@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3独立空間 感性観光推薦システム</title>
+  <link rel="stylesheet" href="./style.css" />
+  <!-- sql.js (ブラウザ内SQLiteエンジン) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/sql-wasm.js"></script>
+</head>
+<body>
+  <header class="header">
+    <div class="container">
+      <h1>3独立空間 感性観光推薦システム</h1>
+      <p class="subtitle">
+        移動・滞在・活動の独立マトリクス × 起点正規化内積 × 大円距離による動的空間結合
+      </p>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ステータスバー -->
+    <div id="status-bar" class="status-bar">SQLite データベースを読み込み中...</div>
+
+    <!-- 入力パネル -->
+    <section class="panel">
+      <h2 class="panel-title">1. 検索条件の入力</h2>
+
+      <!-- 共通入力：出発地 -->
+      <div class="form-row">
+        <label for="origin-select" class="field-label">共通入力：出発地（都市名）</label>
+        <select id="origin-select" class="select-box"></select>
+      </div>
+
+      <!-- パターン選択 -->
+      <div class="form-row">
+        <span class="field-label">推薦パターン（起点空間と遷移順序）</span>
+        <div id="pattern-selector" class="pattern-grid">
+          <label class="pattern-option">
+            <input type="radio" name="pattern" value="p1" checked />
+            <span class="pattern-card">
+              <strong>① 移動 → 滞在 → 活動</strong>
+              <small>環境変化の印象から目的地を決定</small>
+            </span>
+          </label>
+          <label class="pattern-option">
+            <input type="radio" name="pattern" value="p2" />
+            <span class="pattern-card">
+              <strong>② 滞在 → 活動 → 移動</strong>
+              <small>宿の条件・印象からプランを決定</small>
+            </span>
+          </label>
+          <label class="pattern-option">
+            <input type="radio" name="pattern" value="p3" />
+            <span class="pattern-card">
+              <strong>③ 活動 → 移動 → 滞在</strong>
+              <small>やりたい体験の印象から拠点を決定</small>
+            </span>
+          </label>
+          <label class="pattern-option">
+            <input type="radio" name="pattern" value="p4" />
+            <span class="pattern-card">
+              <strong>④ 日帰り：移動 → 活動</strong>
+              <small>滞在空間をスキップして直接遷移</small>
+            </span>
+          </label>
+        </div>
+      </div>
+
+      <!-- 起点別入力エリア（選択パターンに応じて自動切替） -->
+      <div id="input-area-move" class="sub-input-area">
+        <span class="field-label">移動空間の印象語 E（複数選択可）</span>
+        <div id="move-words-box" class="chip-grid"></div>
+      </div>
+
+      <div id="input-area-stay" class="sub-input-area hidden">
+        <div class="filter-grid">
+          <div>
+            <label for="max-wtime" class="field-label">駅からの最大所要時間（分）</label>
+            <input type="number" id="max-wtime" class="number-box" min="1" max="60" value="5" />
+          </div>
+          <div>
+            <label for="max-cost" class="field-label">最大宿泊料金（円）</label>
+            <input type="number" id="max-cost" class="number-box" min="1000" max="100000" step="500" value="10000" />
+          </div>
+        </div>
+        <span class="field-label">滞在空間の印象語 S（複数選択可）</span>
+        <div id="stay-words-box" class="chip-grid"></div>
+      </div>
+
+      <div id="input-area-activity" class="sub-input-area hidden">
+        <span class="field-label">活動空間の印象語 A（複数選択可）</span>
+        <div id="activity-words-box" class="chip-grid"></div>
+      </div>
+
+      <div class="action-bar">
+        <button id="run-btn" class="primary-btn" disabled>推薦クエリを実行</button>
+        <button id="reset-btn" class="secondary-btn" disabled>検証用デフォルト値に戻す</button>
+      </div>
+      <p id="validation-msg" class="validation-msg hidden"></p>
+    </section>
+
+    <!-- 最終推薦結果 -->
+    <section class="panel">
+      <h2 class="panel-title">2. 推薦結果（最終出力）</h2>
+      <div id="result-area" class="result-area">
+        <p class="placeholder">データベースの読み込みが完了すると結果が表示されます。</p>
+      </div>
+    </section>
+
+    <!-- 計算過程トレース -->
+    <section class="panel">
+      <div class="panel-header-flex">
+        <h2 class="panel-title">3. 計算過程トレース（SQLステップ検算）</h2>
+        <button id="toggle-trace-btn" class="text-btn">開閉</button>
+      </div>
+      <div id="trace-area" class="trace-area"></div>
+    </section>
+
+    <!-- 基本データベース確認（折りたたみ） -->
+    <section class="panel">
+      <details>
+        <summary class="details-summary">4. 基本データベース確認（3独立空間マトリクス：data.sql）</summary>
+        <div id="db-preview-area" class="trace-area"></div>
+      </details>
+    </section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>
