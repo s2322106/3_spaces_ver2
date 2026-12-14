@@ -67,6 +67,16 @@
         </div>
       </div>
 
+      <!-- 活動空間の探索半径（活動空間へ距離遷移するパターン①・②・④で表示） -->
+      <div id="input-area-radius" class="form-row">
+        <label for="activity-radius" class="field-label">活動空間の探索半径（基準地点からの大円距離）</label>
+        <select id="activity-radius" class="select-box">
+          <option value="3">3 km 以内</option>
+          <option value="5" selected>5 km 以内（標準）</option>
+          <option value="10">10 km 以内</option>
+        </select>
+      </div>
+
       <!-- 起点別入力エリア（選択パターンに応じて自動切替） -->
       <div id="input-area-move" class="sub-input-area">
         <span class="field-label">移動空間の印象語 E（複数選択可）</span>
