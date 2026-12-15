@@ -1006,14 +1006,14 @@ function renderMap(patternKey, pipeline, rows) {
     }
   }
 
-  // 2. 移動先都市（緑ピン：#16a34a）※日帰り(p4)の基準地点、および活動起点(p3)で表示
-  if ((patternKey === "p4" || patternKey === "p3") && row.dest_lat != null && row.dest_lng != null) {
+    // 2. 移動先都市（緑ピン：#16a34a）※全パターンで表示
+  if (row.dest_lat != null && row.dest_lng != null) {
     const cityLatLng = [Number(row.dest_lat), Number(row.dest_lng)];
     boundsPoints.push(cityLatLng);
 
     const cityMarker = L.marker(cityLatLng, {
       icon: createPinIcon("#16a34a", "都"),
-      zIndexOffset: 400
+      zIndexOffset: 300
     });
     cityMarker.bindPopup(`
       <strong>【移動空間】${escapeHtml(row.dest_city)}</strong><br/>
@@ -1033,6 +1033,7 @@ function renderMap(patternKey, pipeline, rows) {
       }).addTo(mapLayerGroup);
     }
   }
+
 
   // 3. 観光スポット（赤ピン：#dc2626）※①②④は近い順1〜5の番号付き、③は1件
   const actSpots = rows.filter((r) => r.shop != null && r.act_lat != null && r.act_lng != null);
