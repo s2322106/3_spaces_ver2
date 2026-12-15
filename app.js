@@ -924,7 +924,7 @@ function renderFinalResult(patternKey, pipeline, rows) {
 }
 
 // ============================================================
-// Leaflet.js による日本地図表示＆ピン立て（宿泊施設＝青／観光スポット＝赤）
+// Leaflet.js による日本地図表示＆ピン立て
 // ============================================================
 function createPinIcon(colorHex, labelText) {
   return L.divIcon({
@@ -1006,7 +1006,7 @@ function renderMap(patternKey, pipeline, rows) {
     }
   }
 
-    // 2. 移動先都市（緑ピン：#16a34a）※全パターンで表示
+  // 2. 移動先都市（緑ピン：#16a34a）※全パターンで表示
   if (row.dest_lat != null && row.dest_lng != null) {
     const cityLatLng = [Number(row.dest_lat), Number(row.dest_lng)];
     boundsPoints.push(cityLatLng);
@@ -1033,7 +1033,6 @@ function renderMap(patternKey, pipeline, rows) {
       }).addTo(mapLayerGroup);
     }
   }
-
 
   // 3. 観光スポット（赤ピン：#dc2626）※①②④は近い順1〜5の番号付き、③は1件
   const actSpots = rows.filter((r) => r.shop != null && r.act_lat != null && r.act_lng != null);
