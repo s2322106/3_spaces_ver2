@@ -9,17 +9,92 @@ const MAX_ACTIVITY_RADIUS_KM = 10.0;
 const MAX_ACTIVITY_TOP_K     = 5;
 
 const DEFAULT_STATE = {
-  originCity: "東京",
+  originHub: "東京駅",
   pattern: "p1",
-  moveWords: ["寒い", "安い", "空いている"],
-  stayFilter: { maxWTime: 5, maxCost: 10000 },
-  stayWords: ["落ち着く", "機能的"],
+  moveWords: ["寒い", "安い"],
+  stayFilter: { maxCost: 10000 },
+  stayWords: ["ゆったりした", "機能的"],
   activityWords: ["温かい", "ワクワクする", "おいしい", "非日常"]
 };
 
 let db = null;
 let leafletMap = null;
 let mapLayerGroup = null;
+
+// ============================================================
+// 共通SQL部品（移動6軸・滞在9軸・活動6軸）
+// ============================================================
+const MOVE_X_TEMP    = "CASE WHEN (dest.temp - o.temp) >= 5.0 THEN 1 WHEN (dest.temp - o.temp) <= -5.0 THEN -1 ELSE 0 END";
+const MOVE_X_HUM     = "CASE WHEN (dest.hum - o.hum) >= 15 THEN 1 WHEN (dest.hum - o.hum) <= -15 THEN -1 ELSE 0 END";
+const MOVE_X_WEATHER = "CASE WHEN (dest.weather - o.weather) > 0 THEN 1 WHEN (dest.weather - o.weather) < 0 THEN -1 ELSE 0 END";
+const MOVE_X_RAIN    = "CASE WHEN (dest.rain - o.rain) >= 10.0 THEN 1 WHEN (dest.rain - o.rain) <= -10.0 THEN -1 ELSE 0 END";
+const MOVE_X_SNOW    = "CASE WHEN (dest.snow - o.snow) >= 5 THEN 1 WHEN (dest.snow - o.snow) <= -5 THEN -1 ELSE 0 END";
+const MOVE_X_PRICE   = "CASE WHEN (dest.price - o.price) >= 3.0 THEN 1 WHEN (dest.price - o.price) <= -3.0 THEN -1 ELSE 0 END";
+
+const MOVE_Q_CTE = `
+  SELECT
+    SIGN(COALESCE(SUM(d.v_temp), 0))    AS q_temp,
+    SIGN(COALESCE(SUM(d.v_hum), 0))     AS q_hum,
+    SIGN(COALESCE(SUM(d.v_weather), 0)) AS q_weather,
+    SIGN(COALESCE(SUM(d.v_rain), 0))    AS q_rain,
+    SIGN(COALESCE(SUM(d.v_snow), 0))    AS q_snow,
+    SIGN(COALESCE(SUM(d.v_price), 0))   AS q_price
+  FROM input_move_words w
+  JOIN move_impression_dict d ON w.word = d.word`;
+
+const MOVE_X_CTE = `
+  SELECT
+    o.hub AS origin_hub, o.m_lat AS o_lat, o.m_lng AS o_lng,
+    dest.hub AS dest_hub, dest.m_lat, dest.m_lng,
+    ${MOVE_X_TEMP}    AS x_temp,
+    ${MOVE_X_HUM}     AS x_hum,
+    ${MOVE_X_WEATHER} AS x_weather,
+    ${MOVE_X_RAIN}    AS x_rain,
+    ${MOVE_X_SNOW}    AS x_snow,
+    ${MOVE_X_PRICE}   AS x_price
+  FROM input_common_origin io
+  JOIN move_matrix o    ON io.origin_hub = o.hub
+  JOIN move_matrix dest ON dest.hub <> o.hub`;
+
+const MOVE_DOT_EXPR = `(x.x_temp*q.q_temp + x.x_hum*q.q_hum + x.x_weather*q.q_weather + x.x_rain*q.q_rain + x.x_snow*q.q_snow + x.x_price*q.q_price)`;
+const MOVE_NORM_X_EXPR = `SQRT(POW(x.x_temp,2) + POW(x.x_hum,2) + POW(x.x_weather,2) + POW(x.x_rain,2) + POW(x.x_snow,2) + POW(x.x_price,2))`;
+const MOVE_NORM_Q_EXPR = `SQRT(POW(q.q_temp,2) + POW(q.q_hum,2) + POW(q.q_weather,2) + POW(q.q_rain,2) + POW(q.q_snow,2) + POW(q.q_price,2))`;
+const MOVE_SIM_EXPR = `COALESCE(1.0 * ${MOVE_DOT_EXPR} / NULLIF(${MOVE_NORM_X_EXPR} * ${MOVE_NORM_Q_EXPR}, 0), 0)`;
+
+const STAY_Q_CTE = `
+  SELECT
+    SIGN(COALESCE(SUM(d.v_f1), 0)) AS q1,
+    SIGN(COALESCE(SUM(d.v_f2), 0)) AS q2,
+    SIGN(COALESCE(SUM(d.v_f3), 0)) AS q3,
+    SIGN(COALESCE(SUM(d.v_f4), 0)) AS q4,
+    SIGN(COALESCE(SUM(d.v_f5), 0)) AS q5,
+    SIGN(COALESCE(SUM(d.v_f6), 0)) AS q6,
+    SIGN(COALESCE(SUM(d.v_f7), 0)) AS q7,
+    SIGN(COALESCE(SUM(d.v_f8), 0)) AS q8,
+    SIGN(COALESCE(SUM(d.v_f9), 0)) AS q9
+  FROM input_stay_words w
+  JOIN stay_impression_dict d ON w.word = d.word`;
+
+const STAY_DOT_EXPR = `(s."f1_高級感"*q.q1 + s."f2_ゆったりした"*q.q2 + s."f3_機能的"*q.q3 + s."f4_開放的"*q.q4 + s."f5_癒される"*q.q5 + s."f6_リゾート感"*q.q6 + s."f7_新しい"*q.q7 + s."f8_和風な"*q.q8 + s."f9_歴史的な"*q.q9)`;
+const STAY_NORM_X_EXPR = `SQRT(POW(s."f1_高級感",2) + POW(s."f2_ゆったりした",2) + POW(s."f3_機能的",2) + POW(s."f4_開放的",2) + POW(s."f5_癒される",2) + POW(s."f6_リゾート感",2) + POW(s."f7_新しい",2) + POW(s."f8_和風な",2) + POW(s."f9_歴史的な",2))`;
+const STAY_NORM_Q_EXPR = `SQRT(POW(q.q1,2) + POW(q.q2,2) + POW(q.q3,2) + POW(q.q4,2) + POW(q.q5,2) + POW(q.q6,2) + POW(q.q7,2) + POW(q.q8,2) + POW(q.q9,2))`;
+const STAY_SIM_EXPR = `COALESCE(1.0 * ${STAY_DOT_EXPR} / NULLIF(${STAY_NORM_X_EXPR} * ${STAY_NORM_Q_EXPR}, 0), 0)`;
+
+const ACT_Q_CTE = `
+  SELECT
+    SIGN(COALESCE(SUM(d.v_fp1), 0)) AS q1,
+    SIGN(COALESCE(SUM(d.v_fp2), 0)) AS q2,
+    SIGN(COALESCE(SUM(d.v_fp3), 0)) AS q3,
+    SIGN(COALESCE(SUM(d.v_fp4), 0)) AS q4,
+    SIGN(COALESCE(SUM(d.v_fp5), 0)) AS q5,
+    SIGN(COALESCE(SUM(d.v_fp6), 0)) AS q6
+  FROM input_activity_words w
+  JOIN activity_impression_dict d ON w.word = d.word`;
+
+const ACT_DOT_EXPR = `(a."fp1_温かい"*q.q1 + a."fp2_ワクワク"*q.q2 + a."fp3_おいしい"*q.q3 + a."fp4_癒される"*q.q4 + a."fp5_静か"*q.q5 + a."fp6_非日常"*q.q6)`;
+const ACT_NORM_X_EXPR = `SQRT(POW(a."fp1_温かい",2) + POW(a."fp2_ワクワク",2) + POW(a."fp3_おいしい",2) + POW(a."fp4_癒される",2) + POW(a."fp5_静か",2) + POW(a."fp6_非日常",2))`;
+const ACT_NORM_Q_EXPR = `SQRT(POW(q.q1,2) + POW(q.q2,2) + POW(q.q3,2) + POW(q.q4,2) + POW(q.q5,2) + POW(q.q6,2))`;
+const ACT_SIM_EXPR = `COALESCE(1.0 * ${ACT_DOT_EXPR} / NULLIF(${ACT_NORM_X_EXPR} * ${ACT_NORM_Q_EXPR}, 0), 0)`;
 
 // ============================================================
 // 初期化（sql.js ロード ＋ data.sql 読み込み ＋ SQL関数登録）
@@ -49,7 +124,6 @@ async function initApp() {
     document.getElementById("reset-btn").disabled = false;
     statusEl.textContent = "準備完了：data.sql（3独立空間マトリクス）をブラウザ内SQLiteに読み込みました。";
 
-    // 初期状態（検証用デフォルト値）で自動実行
     runRecommendation();
   } catch (err) {
     statusEl.textContent = `エラー: ${err.message}（※ローカル直開きではなく GitHub Pages またはローカルサーバ経由で開いてください）`;
@@ -58,7 +132,7 @@ async function initApp() {
   }
 }
 
-// SQLiteへ大円距離・数学関数を登録（MySQL / DB Fiddleと同一クエリを動かすため）
+// SQLiteへ大円距離・数学関数を登録
 function registerCustomFunctions(database) {
   database.create_function("calc_distance_km", (lat1, lng1, lat2, lng2) => {
     if (lat1 == null || lng1 == null || lat2 == null || lng2 == null) return null;
@@ -90,14 +164,12 @@ function registerCustomFunctions(database) {
 // DBの内容からUI選択肢を動的生成（data.sql変更時に自動追従）
 // ============================================================
 function buildInputControlsFromDB() {
-  // 出発地プルダウン
-  const cities = queryRows("SELECT city FROM move_matrix ORDER BY rowid;");
+  const hubs = queryRows("SELECT hub FROM move_matrix ORDER BY rowid;");
   const originSelect = document.getElementById("origin-select");
-  originSelect.innerHTML = cities
-    .map((r) => `<option value="${escapeHtml(r.city)}">${escapeHtml(r.city)}</option>`)
+  originSelect.innerHTML = hubs
+    .map((r) => `<option value="${escapeHtml(r.hub)}">${escapeHtml(r.hub)}</option>`)
     .join("");
 
-  // 各空間の印象語チェックボックス
   renderWordChips("move-words-box", "move-word", queryRows("SELECT word FROM move_impression_dict ORDER BY rowid;"));
   renderWordChips("stay-words-box", "stay-word", queryRows("SELECT word FROM stay_impression_dict ORDER BY rowid;"));
   renderWordChips("activity-words-box", "activity-word", queryRows("SELECT word FROM activity_impression_dict ORDER BY rowid;"));
@@ -119,9 +191,8 @@ function renderWordChips(containerId, inputName, rows) {
 }
 
 function applyDefaultInputs() {
-  document.getElementById("origin-select").value = DEFAULT_STATE.originCity;
+  document.getElementById("origin-select").value = DEFAULT_STATE.originHub;
   document.querySelector(`input[name="pattern"][value="${DEFAULT_STATE.pattern}"]`).checked = true;
-  document.getElementById("max-wtime").value = DEFAULT_STATE.stayFilter.maxWTime;
   document.getElementById("max-cost").value = DEFAULT_STATE.stayFilter.maxCost;
 
   setCheckedValues("move-word", DEFAULT_STATE.moveWords);
@@ -175,29 +246,28 @@ function toggleInputAreas() {
 // UI入力値をSQLiteの入力テーブルへ反映
 // ============================================================
 function syncInputsToDB() {
-  const originCity = document.getElementById("origin-select").value;
+  const originHub = document.getElementById("origin-select").value;
   const moveWords = getCheckedValues("move-word");
   const stayWords = getCheckedValues("stay-word");
   const activityWords = getCheckedValues("activity-word");
-  const maxWTime = Number(document.getElementById("max-wtime").value) || 0;
   const maxCost = Number(document.getElementById("max-cost").value) || 0;
 
   db.run("DELETE FROM input_common_origin;");
-  db.run("INSERT INTO input_common_origin VALUES (?);", [originCity]);
+  db.run("INSERT INTO input_common_origin (origin_hub) VALUES (?);", [originHub]);
 
   db.run("DELETE FROM input_move_words;");
-  moveWords.forEach((w) => db.run("INSERT INTO input_move_words VALUES (?);", [w]));
+  moveWords.forEach((w) => db.run("INSERT INTO input_move_words (word) VALUES (?);", [w]));
 
   db.run("DELETE FROM input_stay_filter;");
-  db.run("INSERT INTO input_stay_filter VALUES (?, ?);", [maxWTime, maxCost]);
+  db.run("INSERT INTO input_stay_filter (max_cost) VALUES (?);", [maxCost]);
 
   db.run("DELETE FROM input_stay_words;");
-  stayWords.forEach((w) => db.run("INSERT INTO input_stay_words VALUES (?);", [w]));
+  stayWords.forEach((w) => db.run("INSERT INTO input_stay_words (word) VALUES (?);", [w]));
 
   db.run("DELETE FROM input_activity_words;");
-  activityWords.forEach((w) => db.run("INSERT INTO input_activity_words VALUES (?);", [w]));
+  activityWords.forEach((w) => db.run("INSERT INTO input_activity_words (word) VALUES (?);", [w]));
 
-  return { originCity, moveWords, stayWords, activityWords, maxWTime, maxCost };
+  return { originHub, moveWords, stayWords, activityWords, maxCost };
 }
 
 // ============================================================
@@ -213,124 +283,87 @@ const PATTERN_PIPELINES = {
         title: "Step 1a: 移動クエリベクトル q_m",
         highlightCount: 0,
         sql: `
-          SELECT
-            SIGN(SUM(d.v_temp))    AS q_temp,
-            SIGN(SUM(d.v_hum))     AS q_hum,
-            SIGN(SUM(d.v_weather)) AS q_weather,
-            SIGN(SUM(d.v_price))   AS q_price,
-            SIGN(SUM(d.v_pop))     AS q_pop,
-            ROUND(SQRT(
-              POW(SIGN(SUM(d.v_temp)),2) + POW(SIGN(SUM(d.v_hum)),2) + POW(SIGN(SUM(d.v_weather)),2)
-              + POW(SIGN(SUM(d.v_price)),2) + POW(SIGN(SUM(d.v_pop)),2)
-            ), 3) AS norm_q
-          FROM input_move_words w
-          JOIN move_impression_dict d ON w.word = d.word;`
+          WITH q AS (${MOVE_Q_CTE})
+          SELECT q.*, ROUND(${MOVE_NORM_Q_EXPR}, 3) AS norm_q
+          FROM q;`
       },
       {
-        title: "Step 1b: 出発地と他都市の環境差分および符号ベクトル x_m",
+        title: "Step 1b: 出発地と他拠点の環境差分および閾値符号ベクトル x_m",
         highlightCount: 0,
         sql: `
           SELECT
-            o.city AS origin_city,
-            dest.city AS dest_city,
-            ROUND(dest.temp - o.temp, 1)   AS diff_temp,    SIGN(dest.temp - o.temp)       AS x_temp,
-            dest.hum - o.hum               AS diff_hum,     SIGN(dest.hum - o.hum)         AS x_hum,
-            dest.weather - o.weather       AS diff_weather, SIGN(dest.weather - o.weather) AS x_weather,
-            ROUND(dest.price - o.price, 1) AS diff_price,   SIGN(dest.price - o.price)     AS x_price,
-            dest.pop - o.pop               AS diff_pop,     SIGN(dest.pop - o.pop)         AS x_pop
+            o.hub AS origin_hub,
+            dest.hub AS dest_hub,
+            ROUND(dest.temp - o.temp, 1)   AS diff_temp,    ${MOVE_X_TEMP}    AS x_temp,
+            dest.hum - o.hum               AS diff_hum,     ${MOVE_X_HUM}     AS x_hum,
+            dest.weather - o.weather       AS diff_weather, ${MOVE_X_WEATHER} AS x_weather,
+            ROUND(dest.rain - o.rain, 1)   AS diff_rain,    ${MOVE_X_RAIN}    AS x_rain,
+            dest.snow - o.snow             AS diff_snow,    ${MOVE_X_SNOW}    AS x_snow,
+            ROUND(dest.price - o.price, 1) AS diff_price,   ${MOVE_X_PRICE}   AS x_price
           FROM input_common_origin io
-          JOIN move_matrix o    ON io.origin_city = o.city
-          JOIN move_matrix dest ON dest.city <> o.city;`
+          JOIN move_matrix o    ON io.origin_hub = o.hub
+          JOIN move_matrix dest ON dest.hub <> o.hub;`
       },
       {
         title: "Step 1c: 移動空間 正規化内積ランキング（1位＝移動先）",
         highlightCount: 1,
         sql: `
-          WITH q AS (
-            SELECT SIGN(SUM(d.v_temp)) AS q_temp, SIGN(SUM(d.v_hum)) AS q_hum,
-                   SIGN(SUM(d.v_weather)) AS q_weather, SIGN(SUM(d.v_price)) AS q_price, SIGN(SUM(d.v_pop)) AS q_pop
-            FROM input_move_words w JOIN move_impression_dict d ON w.word = d.word
-          ),
-          x AS (
-            SELECT o.city AS origin_city, dest.city AS dest_city,
-                   SIGN(dest.temp - o.temp) AS x_temp, SIGN(dest.hum - o.hum) AS x_hum,
-                   SIGN(dest.weather - o.weather) AS x_weather, SIGN(dest.price - o.price) AS x_price,
-                   SIGN(dest.pop - o.pop) AS x_pop
-            FROM input_common_origin io
-            JOIN move_matrix o ON io.origin_city = o.city
-            JOIN move_matrix dest ON dest.city <> o.city
-          ),
+          WITH q AS (${MOVE_Q_CTE}),
+          x AS (${MOVE_X_CTE}),
           calc AS (
-            SELECT x.origin_city, x.dest_city,
-              (x.x_temp*q.q_temp + x.x_hum*q.q_hum + x.x_weather*q.q_weather + x.x_price*q.q_price + x.x_pop*q.q_pop) AS dot_product,
-              SQRT(POW(x.x_temp,2) + POW(x.x_hum,2) + POW(x.x_weather,2) + POW(x.x_price,2) + POW(x.x_pop,2)) AS norm_x,
-              SQRT(POW(q.q_temp,2) + POW(q.q_hum,2) + POW(q.q_weather,2) + POW(q.q_price,2) + POW(q.q_pop,2)) AS norm_q
+            SELECT
+              x.origin_hub, x.dest_hub,
+              ${MOVE_DOT_EXPR}    AS dot_product,
+              ${MOVE_NORM_X_EXPR} AS norm_x,
+              ${MOVE_NORM_Q_EXPR} AS norm_q
             FROM x CROSS JOIN q
           )
           SELECT
-            origin_city, dest_city,
+            origin_hub, dest_hub,
             dot_product AS 内積_分子,
             ROUND(norm_x, 3) AS norm_x,
             ROUND(norm_q, 3) AS norm_q,
             ROUND(norm_x * norm_q, 3) AS 分母,
             ROUND(COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0), 3) AS sim_move
           FROM calc
-          ORDER BY sim_move DESC, dest_city ASC;`
+          ORDER BY sim_move DESC, dest_hub ASC;`
       },
       {
         title: "Step 2: 移動先1位の座標 → 滞在空間 大円距離ランキング（1位＝滞在先）",
         highlightCount: 1,
         sql: `
-          WITH q AS (
-            SELECT SIGN(SUM(d.v_temp)) AS q_temp, SIGN(SUM(d.v_hum)) AS q_hum, SIGN(SUM(d.v_weather)) AS q_weather,
-                   SIGN(SUM(d.v_price)) AS q_price, SIGN(SUM(d.v_pop)) AS q_pop
-            FROM input_move_words w JOIN move_impression_dict d ON w.word = d.word
-          ),
+          WITH q AS (${MOVE_Q_CTE}),
+          x AS (${MOVE_X_CTE}),
           p1_move AS (
-            SELECT dest.city AS dest_city, dest.c_lat, dest.c_lng
-            FROM input_common_origin io JOIN move_matrix o ON io.origin_city = o.city
-            JOIN move_matrix dest ON dest.city <> o.city CROSS JOIN q
-            ORDER BY COALESCE(
-              1.0 * (SIGN(dest.temp-o.temp)*q.q_temp + SIGN(dest.hum-o.hum)*q.q_hum + SIGN(dest.weather-o.weather)*q.q_weather
-               + SIGN(dest.price-o.price)*q.q_price + SIGN(dest.pop-o.pop)*q.q_pop) /
-              NULLIF(SQRT(POW(SIGN(dest.temp-o.temp),2)+POW(SIGN(dest.hum-o.hum),2)+POW(SIGN(dest.weather-o.weather),2)
-                         +POW(SIGN(dest.price-o.price),2)+POW(SIGN(dest.pop-o.pop),2))
-              * SQRT(POW(q.q_temp,2)+POW(q.q_hum,2)+POW(q.q_weather,2)+POW(q.q_price,2)+POW(q.q_pop,2)), 0), 0
-            ) DESC, dest.city ASC
+            SELECT x.dest_hub, x.m_lat, x.m_lng,
+                   ROUND(${MOVE_SIM_EXPR}, 3) AS sim_move
+            FROM x CROSS JOIN q
+            ORDER BY sim_move DESC, x.dest_hub ASC
             LIMIT 1
           )
           SELECT
-            m.dest_city AS 基準移動先, s.hotel, s.w_time, s.cost,
-            ROUND(calc_distance_km(m.c_lat, m.c_lng, s.h_lat, s.h_lng), 2) AS dist_km
+            m.dest_hub AS 基準移動先, s.hotel, s.cost,
+            ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS dist_km
           FROM p1_move m CROSS JOIN stay_matrix s
-          ORDER BY dist_km ASC;`
+          ORDER BY dist_km ASC, s.hotel ASC;`
       },
       {
         title: `Step 3: 滞在先1位の座標 → 活動空間 大円距離抽出（${MAX_ACTIVITY_RADIUS_KM}km以内・上位${MAX_ACTIVITY_TOP_K}件）`,
         highlightCount: MAX_ACTIVITY_TOP_K,
         sql: `
-          WITH q AS (
-            SELECT SIGN(SUM(d.v_temp)) AS q_temp, SIGN(SUM(d.v_hum)) AS q_hum, SIGN(SUM(d.v_weather)) AS q_weather,
-                   SIGN(SUM(d.v_price)) AS q_price, SIGN(SUM(d.v_pop)) AS q_pop
-            FROM input_move_words w JOIN move_impression_dict d ON w.word = d.word
-          ),
+          WITH q AS (${MOVE_Q_CTE}),
+          x AS (${MOVE_X_CTE}),
           p1_move AS (
-            SELECT dest.city AS dest_city, dest.c_lat, dest.c_lng
-            FROM input_common_origin io JOIN move_matrix o ON io.origin_city = o.city
-            JOIN move_matrix dest ON dest.city <> o.city CROSS JOIN q
-            ORDER BY COALESCE(
-              1.0 * (SIGN(dest.temp-o.temp)*q.q_temp + SIGN(dest.hum-o.hum)*q.q_hum + SIGN(dest.weather-o.weather)*q.q_weather
-               + SIGN(dest.price-o.price)*q.q_price + SIGN(dest.pop-o.pop)*q.q_pop) /
-              NULLIF(SQRT(POW(SIGN(dest.temp-o.temp),2)+POW(SIGN(dest.hum-o.hum),2)+POW(SIGN(dest.weather-o.weather),2)
-                         +POW(SIGN(dest.price-o.price),2)+POW(SIGN(dest.pop-o.pop),2))
-              * SQRT(POW(q.q_temp,2)+POW(q.q_hum,2)+POW(q.q_weather,2)+POW(q.q_price,2)+POW(q.q_pop,2)), 0), 0
-            ) DESC, dest.city ASC
+            SELECT x.dest_hub, x.m_lat, x.m_lng,
+                   ROUND(${MOVE_SIM_EXPR}, 3) AS sim_move
+            FROM x CROSS JOIN q
+            ORDER BY sim_move DESC, x.dest_hub ASC
             LIMIT 1
           ),
           p1_stay AS (
             SELECT s.hotel, s.h_lat, s.h_lng
             FROM p1_move m CROSS JOIN stay_matrix s
-            ORDER BY calc_distance_km(m.c_lat, m.c_lng, s.h_lat, s.h_lng) ASC
+            ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
             LIMIT 1
           )
           SELECT
@@ -342,39 +375,28 @@ const PATTERN_PIPELINES = {
       }
     ],
     finalSql: `
-      WITH origin_info AS (
-        SELECT m.city AS origin_city, m.c_lat AS o_lat, m.c_lng AS o_lng
-        FROM input_common_origin io JOIN move_matrix m ON io.origin_city = m.city
-      ),
-      q AS (
-        SELECT SIGN(SUM(d.v_temp)) AS q_temp, SIGN(SUM(d.v_hum)) AS q_hum, SIGN(SUM(d.v_weather)) AS q_weather,
-               SIGN(SUM(d.v_price)) AS q_price, SIGN(SUM(d.v_pop)) AS q_pop
-        FROM input_move_words w JOIN move_impression_dict d ON w.word = d.word
-      ),
+      WITH q AS (${MOVE_Q_CTE}),
+      x AS (${MOVE_X_CTE}),
       p1_move AS (
-        SELECT oi.origin_city, oi.o_lat, oi.o_lng, dest.city AS dest_city, dest.c_lat, dest.c_lng,
-          ROUND(COALESCE(
-            1.0 * (SIGN(dest.temp-o.temp)*q.q_temp + SIGN(dest.hum-o.hum)*q.q_hum + SIGN(dest.weather-o.weather)*q.q_weather
-             + SIGN(dest.price-o.price)*q.q_price + SIGN(dest.pop-o.pop)*q.q_pop) /
-            NULLIF(SQRT(POW(SIGN(dest.temp-o.temp),2)+POW(SIGN(dest.hum-o.hum),2)+POW(SIGN(dest.weather-o.weather),2)
-                       +POW(SIGN(dest.price-o.price),2)+POW(SIGN(dest.pop-o.pop),2))
-            * SQRT(POW(q.q_temp,2)+POW(q.q_hum,2)+POW(q.q_weather,2)+POW(q.q_price,2)+POW(q.q_pop,2)), 0), 0
-          ), 3) AS sim_score
-        FROM input_common_origin io JOIN move_matrix o ON io.origin_city = o.city
-        JOIN move_matrix dest ON dest.city <> o.city CROSS JOIN q CROSS JOIN origin_info oi
-        ORDER BY sim_score DESC, dest.city ASC LIMIT 1
+        SELECT
+          x.origin_hub, x.o_lat, x.o_lng, x.dest_hub, x.m_lat, x.m_lng,
+          ROUND(${MOVE_SIM_EXPR}, 3) AS sim_score
+        FROM x CROSS JOIN q
+        ORDER BY sim_score DESC, x.dest_hub ASC
+        LIMIT 1
       ),
       p1_stay AS (
-        SELECT m.*, s.hotel, s.w_time, s.cost, s.h_lat, s.h_lng,
-               ROUND(calc_distance_km(m.c_lat, m.c_lng, s.h_lat, s.h_lng), 2) AS step2_dist_km
+        SELECT m.*, s.hotel, s.cost, s.h_lat, s.h_lng,
+               ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS step2_dist_km
         FROM p1_move m CROSS JOIN stay_matrix s
-        ORDER BY calc_distance_km(m.c_lat, m.c_lng, s.h_lat, s.h_lng) ASC LIMIT 1
+        ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
+        LIMIT 1
       )
       SELECT
-        s.sim_score, s.origin_city, s.dest_city,
-        s.c_lat AS dest_lat, s.c_lng AS dest_lng,
-        ROUND(calc_distance_km(s.o_lat, s.o_lng, s.c_lat, s.c_lng), 1) AS move_dist_km,
-        s.hotel, s.cost, s.w_time,
+        s.sim_score, s.origin_hub, s.dest_hub,
+        s.m_lat AS dest_lat, s.m_lng AS dest_lng,
+        ROUND(calc_distance_km(s.o_lat, s.o_lng, s.m_lat, s.m_lng), 1) AS move_dist_km,
+        s.hotel, s.cost,
         s.h_lat AS stay_lat, s.h_lng AS stay_lng, s.step2_dist_km,
         a.verb, a.shop,
         a.s_lat AS act_lat, a.s_lng AS act_lng,
@@ -399,70 +421,56 @@ const PATTERN_PIPELINES = {
         title: "Step 1a: 滞在クエリベクトル q_s",
         highlightCount: 0,
         sql: `
-          SELECT
-            SIGN(SUM(d.v_f1)) AS q_f1, SIGN(SUM(d.v_f2)) AS q_f2, SIGN(SUM(d.v_f3)) AS q_f3,
-            SIGN(SUM(d.v_f4)) AS q_f4, SIGN(SUM(d.v_f5)) AS q_f5, SIGN(SUM(d.v_f6)) AS q_f6,
-            ROUND(SQRT(
-              POW(SIGN(SUM(d.v_f1)),2) + POW(SIGN(SUM(d.v_f2)),2) + POW(SIGN(SUM(d.v_f3)),2)
-              + POW(SIGN(SUM(d.v_f4)),2) + POW(SIGN(SUM(d.v_f5)),2) + POW(SIGN(SUM(d.v_f6)),2)
-            ), 3) AS norm_q
-          FROM input_stay_words w JOIN stay_impression_dict d ON w.word = d.word;`
+          WITH q AS (${STAY_Q_CTE})
+          SELECT q.*, ROUND(${STAY_NORM_Q_EXPR}, 3) AS norm_q
+          FROM q;`
       },
       {
-        title: "Step 1b: 滞在空間 物理条件フィルタリング判定（全件）",
+        title: "Step 1b: 滞在空間 料金フィルタリング判定（全件）",
         highlightCount: 0,
         sql: `
           SELECT
-            s.hotel, s.w_time, f.max_w_time, s.cost, f.max_cost,
-            CASE WHEN s.w_time <= f.max_w_time AND s.cost <= f.max_cost THEN '通過' ELSE '除外' END AS filter_status
+            s.hotel, s.cost, f.max_cost,
+            CASE WHEN s.cost <= f.max_cost THEN '通過' ELSE '除外' END AS filter_status
           FROM stay_matrix s CROSS JOIN input_stay_filter f
-          ORDER BY filter_status DESC, s.cost ASC;`
+          ORDER BY CASE WHEN s.cost <= f.max_cost THEN 0 ELSE 1 END ASC, s.cost ASC;`
       },
       {
         title: "Step 1c: 滞在空間 正規化内積ランキング（1位＝滞在先）",
         highlightCount: 1,
         sql: `
-          WITH q AS (
-            SELECT SIGN(SUM(d.v_f1)) AS q1, SIGN(SUM(d.v_f2)) AS q2, SIGN(SUM(d.v_f3)) AS q3,
-                   SIGN(SUM(d.v_f4)) AS q4, SIGN(SUM(d.v_f5)) AS q5, SIGN(SUM(d.v_f6)) AS q6
-            FROM input_stay_words w JOIN stay_impression_dict d ON w.word = d.word
-          ),
+          WITH q AS (${STAY_Q_CTE}),
           calc AS (
-            SELECT s.hotel, s.w_time, s.cost,
-              (s.f1_高級感*q.q1 + s.f2_落ち着く*q.q2 + s.f3_機能的*q.q3 + s.f4_開放的*q.q4 + s.f5_癒される*q.q5 + s.f6_カジュアル*q.q6) AS dot_product,
-              SQRT(POW(s.f1_高級感,2)+POW(s.f2_落ち着く,2)+POW(s.f3_機能的,2)+POW(s.f4_開放的,2)+POW(s.f5_癒される,2)+POW(s.f6_カジュアル,2)) AS norm_x,
-              SQRT(POW(q.q1,2)+POW(q.q2,2)+POW(q.q3,2)+POW(q.q4,2)+POW(q.q5,2)+POW(q.q6,2)) AS norm_q
+            SELECT
+              s.hotel, s.cost,
+              ${STAY_DOT_EXPR}    AS dot_product,
+              ${STAY_NORM_X_EXPR} AS norm_x,
+              ${STAY_NORM_Q_EXPR} AS norm_q
             FROM stay_matrix s CROSS JOIN input_stay_filter f CROSS JOIN q
-            WHERE s.w_time <= f.max_w_time AND s.cost <= f.max_cost
+            WHERE s.cost <= f.max_cost
           )
           SELECT
-            hotel, w_time, cost,
+            hotel, cost,
             dot_product AS 内積_分子,
             ROUND(norm_x, 3) AS norm_x,
             ROUND(norm_q, 3) AS norm_q,
             ROUND(norm_x * norm_q, 3) AS 分母,
             ROUND(COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0), 3) AS sim_stay
           FROM calc
-          ORDER BY sim_stay DESC, cost ASC;`
+          ORDER BY sim_stay DESC, cost ASC, hotel ASC;`
       },
       {
         title: `Step 2: 滞在先1位の座標 → 活動空間 大円距離抽出（${MAX_ACTIVITY_RADIUS_KM}km以内・上位${MAX_ACTIVITY_TOP_K}件）`,
         highlightCount: MAX_ACTIVITY_TOP_K,
         sql: `
-          WITH q AS (
-            SELECT SIGN(SUM(d.v_f1)) AS q1, SIGN(SUM(d.v_f2)) AS q2, SIGN(SUM(d.v_f3)) AS q3,
-                   SIGN(SUM(d.v_f4)) AS q4, SIGN(SUM(d.v_f5)) AS q5, SIGN(SUM(d.v_f6)) AS q6
-            FROM input_stay_words w JOIN stay_impression_dict d ON w.word = d.word
-          ),
+          WITH q AS (${STAY_Q_CTE}),
           p2_stay AS (
-            SELECT s.hotel, s.h_lat, s.h_lng
+            SELECT s.hotel, s.h_lat, s.h_lng,
+                   ROUND(${STAY_SIM_EXPR}, 3) AS sim_stay
             FROM stay_matrix s CROSS JOIN input_stay_filter f CROSS JOIN q
-            WHERE s.w_time <= f.max_w_time AND s.cost <= f.max_cost
-            ORDER BY COALESCE(
-              1.0 * (s.f1_高級感*q.q1+s.f2_落ち着く*q.q2+s.f3_機能的*q.q3+s.f4_開放的*q.q4+s.f5_癒される*q.q5+s.f6_カジュアル*q.q6) /
-              NULLIF(SQRT(POW(s.f1_高級感,2)+POW(s.f2_落ち着く,2)+POW(s.f3_機能的,2)+POW(s.f4_開放的,2)+POW(s.f5_癒される,2)+POW(s.f6_カジュアル,2))
-              * SQRT(POW(q.q1,2)+POW(q.q2,2)+POW(q.q3,2)+POW(q.q4,2)+POW(q.q5,2)+POW(q.q6,2)), 0), 0
-            ) DESC, s.cost ASC LIMIT 1
+            WHERE s.cost <= f.max_cost
+            ORDER BY sim_stay DESC, s.cost ASC, s.hotel ASC
+            LIMIT 1
           )
           SELECT
             s.hotel AS 基準滞在先, a.shop, a.verb,
@@ -472,29 +480,24 @@ const PATTERN_PIPELINES = {
           ORDER BY dist_km ASC LIMIT ${MAX_ACTIVITY_TOP_K};`
       },
       {
-        title: "Step 3: 活動場所1位の座標 → 移動空間（都市）大円距離ランキング（1位＝移動先）",
+        title: "Step 3: 活動場所1位の座標 → 移動空間（拠点）大円距離ランキング（1位＝移動先）",
         highlightCount: 1,
         sql: `
-          WITH q AS (
-            SELECT SIGN(SUM(d.v_f1)) AS q1, SIGN(SUM(d.v_f2)) AS q2, SIGN(SUM(d.v_f3)) AS q3,
-                   SIGN(SUM(d.v_f4)) AS q4, SIGN(SUM(d.v_f5)) AS q5, SIGN(SUM(d.v_f6)) AS q6
-            FROM input_stay_words w JOIN stay_impression_dict d ON w.word = d.word
-          ),
+          WITH q AS (${STAY_Q_CTE}),
           p2_stay AS (
-            SELECT s.hotel, s.h_lat, s.h_lng
+            SELECT s.hotel, s.h_lat, s.h_lng,
+                   ROUND(${STAY_SIM_EXPR}, 3) AS sim_stay
             FROM stay_matrix s CROSS JOIN input_stay_filter f CROSS JOIN q
-            WHERE s.w_time <= f.max_w_time AND s.cost <= f.max_cost
-            ORDER BY COALESCE(
-              1.0 * (s.f1_高級感*q.q1+s.f2_落ち着く*q.q2+s.f3_機能的*q.q3+s.f4_開放的*q.q4+s.f5_癒される*q.q5+s.f6_カジュアル*q.q6) /
-              NULLIF(SQRT(POW(s.f1_高級感,2)+POW(s.f2_落ち着く,2)+POW(s.f3_機能的,2)+POW(s.f4_開放的,2)+POW(s.f5_癒される,2)+POW(s.f6_カジュアル,2))
-              * SQRT(POW(q.q1,2)+POW(q.q2,2)+POW(q.q3,2)+POW(q.q4,2)+POW(q.q5,2)+POW(q.q6,2)), 0), 0
-            ) DESC, s.cost ASC LIMIT 1
+            WHERE s.cost <= f.max_cost
+            ORDER BY sim_stay DESC, s.cost ASC, s.hotel ASC
+            LIMIT 1
           ),
           p2_act AS (
             SELECT a.shop, a.s_lat, a.s_lng
             FROM p2_stay s CROSS JOIN activity_matrix a
             WHERE calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
-            ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC LIMIT 1
+            ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC
+            LIMIT 1
           ),
           p2_ref AS (
             SELECT
@@ -504,36 +507,29 @@ const PATTERN_PIPELINES = {
             FROM p2_stay s
           )
           SELECT
-            r.ref_name AS 基準地点, o.city AS origin_city, m.city AS dest_city,
-            ROUND(calc_distance_km(r.ref_lat, r.ref_lng, m.c_lat, m.c_lng), 2) AS 基準_都市間距離_km,
-            ROUND(calc_distance_km(o.c_lat, o.c_lng, m.c_lat, m.c_lng), 1) AS 出発地_移動先距離_km
+            r.ref_name AS 基準地点, o.hub AS origin_hub, m.hub AS dest_hub,
+            ROUND(calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng), 2) AS 基準_拠点間距離_km,
+            ROUND(calc_distance_km(o.m_lat, o.m_lng, m.m_lat, m.m_lng), 1) AS 出発地_移動先距離_km
           FROM p2_ref r
           CROSS JOIN input_common_origin io
-          JOIN move_matrix o ON io.origin_city = o.city
+          JOIN move_matrix o ON io.origin_hub = o.hub
           CROSS JOIN move_matrix m
-          ORDER BY 基準_都市間距離_km ASC;`
+          ORDER BY 基準_拠点間距離_km ASC, m.hub ASC;`
       }
     ],
     finalSql: `
       WITH origin_info AS (
-        SELECT m.city AS origin_city, m.c_lat AS o_lat, m.c_lng AS o_lng
-        FROM input_common_origin io JOIN move_matrix m ON io.origin_city = m.city
+        SELECT m.hub AS origin_hub, m.m_lat AS o_lat, m.m_lng AS o_lng
+        FROM input_common_origin io JOIN move_matrix m ON io.origin_hub = m.hub
       ),
-      q AS (
-        SELECT SIGN(SUM(d.v_f1)) AS q1, SIGN(SUM(d.v_f2)) AS q2, SIGN(SUM(d.v_f3)) AS q3,
-               SIGN(SUM(d.v_f4)) AS q4, SIGN(SUM(d.v_f5)) AS q5, SIGN(SUM(d.v_f6)) AS q6
-        FROM input_stay_words w JOIN stay_impression_dict d ON w.word = d.word
-      ),
+      q AS (${STAY_Q_CTE}),
       p2_stay AS (
-        SELECT s.hotel, s.w_time, s.cost, s.h_lat, s.h_lng,
-          ROUND(COALESCE(
-            1.0 * (s.f1_高級感*q.q1+s.f2_落ち着く*q.q2+s.f3_機能的*q.q3+s.f4_開放的*q.q4+s.f5_癒される*q.q5+s.f6_カジュアル*q.q6) /
-            NULLIF(SQRT(POW(s.f1_高級感,2)+POW(s.f2_落ち着く,2)+POW(s.f3_機能的,2)+POW(s.f4_開放的,2)+POW(s.f5_癒される,2)+POW(s.f6_カジュアル,2))
-            * SQRT(POW(q.q1,2)+POW(q.q2,2)+POW(q.q3,2)+POW(q.q4,2)+POW(q.q5,2)+POW(q.q6,2)), 0), 0
-          ), 3) AS sim_score
+        SELECT s.hotel, s.cost, s.h_lat, s.h_lng,
+               ROUND(${STAY_SIM_EXPR}, 3) AS sim_score
         FROM stay_matrix s CROSS JOIN input_stay_filter f CROSS JOIN q
-        WHERE s.w_time <= f.max_w_time AND s.cost <= f.max_cost
-        ORDER BY sim_score DESC, s.cost ASC LIMIT 1
+        WHERE s.cost <= f.max_cost
+        ORDER BY sim_score DESC, s.cost ASC, s.hotel ASC
+        LIMIT 1
       ),
       p2_acts AS (
         SELECT a.verb, a.shop, a.s_lat, a.s_lng,
@@ -549,16 +545,17 @@ const PATTERN_PIPELINES = {
         FROM p2_stay s
       ),
       p2_move AS (
-        SELECT m.city AS dest_city, m.c_lat, m.c_lng,
-               ROUND(calc_distance_km(r.ref_lat, r.ref_lng, m.c_lat, m.c_lng), 2) AS step3_dist_km
+        SELECT m.hub AS dest_hub, m.m_lat, m.m_lng,
+               ROUND(calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng), 2) AS step3_dist_km
         FROM p2_ref r CROSS JOIN move_matrix m
-        ORDER BY step3_dist_km ASC LIMIT 1
+        ORDER BY step3_dist_km ASC, m.hub ASC
+        LIMIT 1
       )
       SELECT
-        s.sim_score, oi.origin_city, m.dest_city,
-        m.c_lat AS dest_lat, m.c_lng AS dest_lng,
-        ROUND(calc_distance_km(oi.o_lat, oi.o_lng, m.c_lat, m.c_lng), 1) AS move_dist_km,
-        s.hotel, s.cost, s.w_time,
+        s.sim_score, oi.origin_hub, m.dest_hub,
+        m.m_lat AS dest_lat, m.m_lng AS dest_lng,
+        ROUND(calc_distance_km(oi.o_lat, oi.o_lng, m.m_lat, m.m_lng), 1) AS move_dist_km,
+        s.hotel, s.cost,
         s.h_lat AS stay_lat, s.h_lng AS stay_lng, NULL AS step2_dist_km,
         a.verb, a.shop,
         a.s_lat AS act_lat, a.s_lng AS act_lng, a.act_dist_km,
@@ -570,7 +567,7 @@ const PATTERN_PIPELINES = {
       ORDER BY a.act_dist_km ASC;`
   },
 
-  // パターン③：活動 → 移動 → 滞在（1対1対応のまま）
+  // パターン③：活動 → 移動 → 滞在（1対1対応）
   p3: {
     label: "③ 活動 → 移動 → 滞在",
     originSpace: "activity",
@@ -579,29 +576,21 @@ const PATTERN_PIPELINES = {
         title: "Step 1a: 活動クエリベクトル q_a",
         highlightCount: 0,
         sql: `
-          SELECT
-            SIGN(SUM(d.v_fp1)) AS q_fp1, SIGN(SUM(d.v_fp2)) AS q_fp2, SIGN(SUM(d.v_fp3)) AS q_fp3,
-            SIGN(SUM(d.v_fp4)) AS q_fp4, SIGN(SUM(d.v_fp5)) AS q_fp5, SIGN(SUM(d.v_fp6)) AS q_fp6,
-            ROUND(SQRT(
-              POW(SIGN(SUM(d.v_fp1)),2) + POW(SIGN(SUM(d.v_fp2)),2) + POW(SIGN(SUM(d.v_fp3)),2)
-              + POW(SIGN(SUM(d.v_fp4)),2) + POW(SIGN(SUM(d.v_fp5)),2) + POW(SIGN(SUM(d.v_fp6)),2)
-            ), 3) AS norm_q
-          FROM input_activity_words w JOIN activity_impression_dict d ON w.word = d.word;`
+          WITH q AS (${ACT_Q_CTE})
+          SELECT q.*, ROUND(${ACT_NORM_Q_EXPR}, 3) AS norm_q
+          FROM q;`
       },
       {
         title: "Step 1b: 活動空間 正規化内積ランキング（1位＝活動先）",
         highlightCount: 1,
         sql: `
-          WITH q AS (
-            SELECT SIGN(SUM(d.v_fp1)) AS q1, SIGN(SUM(d.v_fp2)) AS q2, SIGN(SUM(d.v_fp3)) AS q3,
-                   SIGN(SUM(d.v_fp4)) AS q4, SIGN(SUM(d.v_fp5)) AS q5, SIGN(SUM(d.v_fp6)) AS q6
-            FROM input_activity_words w JOIN activity_impression_dict d ON w.word = d.word
-          ),
+          WITH q AS (${ACT_Q_CTE}),
           calc AS (
-            SELECT a.shop, a.verb,
-              (a.fp1_温かい*q.q1 + a.fp2_ワクワク*q.q2 + a.fp3_おいしい*q.q3 + a.fp4_癒される*q.q4 + a.fp5_静か*q.q5 + a.fp6_非日常*q.q6) AS dot_product,
-              SQRT(POW(a.fp1_温かい,2)+POW(a.fp2_ワクワク,2)+POW(a.fp3_おいしい,2)+POW(a.fp4_癒される,2)+POW(a.fp5_静か,2)+POW(a.fp6_非日常,2)) AS norm_x,
-              SQRT(POW(q.q1,2)+POW(q.q2,2)+POW(q.q3,2)+POW(q.q4,2)+POW(q.q5,2)+POW(q.q6,2)) AS norm_q
+            SELECT
+              a.shop, a.verb,
+              ${ACT_DOT_EXPR}    AS dot_product,
+              ${ACT_NORM_X_EXPR} AS norm_x,
+              ${ACT_NORM_Q_EXPR} AS norm_q
             FROM activity_matrix a CROSS JOIN q
           )
           SELECT
@@ -615,101 +604,85 @@ const PATTERN_PIPELINES = {
           ORDER BY sim_act DESC, shop ASC;`
       },
       {
-        title: "Step 2: 活動場所1位の座標 → 移動空間（都市）大円距離ランキング（1位＝移動先）",
+        title: "Step 2: 活動場所1位の座標 → 移動空間（拠点）大円距離ランキング（1位＝移動先）",
         highlightCount: 1,
         sql: `
-          WITH q AS (
-            SELECT SIGN(SUM(d.v_fp1)) AS q1, SIGN(SUM(d.v_fp2)) AS q2, SIGN(SUM(d.v_fp3)) AS q3,
-                   SIGN(SUM(d.v_fp4)) AS q4, SIGN(SUM(d.v_fp5)) AS q5, SIGN(SUM(d.v_fp6)) AS q6
-            FROM input_activity_words w JOIN activity_impression_dict d ON w.word = d.word
-          ),
+          WITH q AS (${ACT_Q_CTE}),
           p3_act AS (
-            SELECT a.shop, a.s_lat, a.s_lng
+            SELECT a.shop, a.s_lat, a.s_lng,
+                   ROUND(${ACT_SIM_EXPR}, 3) AS sim_act
             FROM activity_matrix a CROSS JOIN q
-            ORDER BY COALESCE(
-              1.0 * (a.fp1_温かい*q.q1+a.fp2_ワクワク*q.q2+a.fp3_おいしい*q.q3+a.fp4_癒される*q.q4+a.fp5_静か*q.q5+a.fp6_非日常*q.q6) /
-              NULLIF(SQRT(POW(a.fp1_温かい,2)+POW(a.fp2_ワクワク,2)+POW(a.fp3_おいしい,2)+POW(a.fp4_癒される,2)+POW(a.fp5_静か,2)+POW(a.fp6_非日常,2))
-              * SQRT(POW(q.q1,2)+POW(q.q2,2)+POW(q.q3,2)+POW(q.q4,2)+POW(q.q5,2)+POW(q.q6,2)), 0), 0
-            ) DESC, a.shop ASC LIMIT 1
+            ORDER BY sim_act DESC, a.shop ASC
+            LIMIT 1
           )
           SELECT
-            a.shop AS 基準活動場所, o.city AS origin_city, m.city AS dest_city,
-            ROUND(calc_distance_km(a.s_lat, a.s_lng, m.c_lat, m.c_lng), 2) AS 活動_都市間距離_km,
-            ROUND(calc_distance_km(o.c_lat, o.c_lng, m.c_lat, m.c_lng), 1) AS 出発地_移動先距離_km
+            a.shop AS 基準活動場所, o.hub AS origin_hub, m.hub AS dest_hub,
+            ROUND(calc_distance_km(a.s_lat, a.s_lng, m.m_lat, m.m_lng), 2) AS 活動_拠点間距離_km,
+            ROUND(calc_distance_km(o.m_lat, o.m_lng, m.m_lat, m.m_lng), 1) AS 出発地_移動先距離_km
           FROM p3_act a
           CROSS JOIN input_common_origin io
-          JOIN move_matrix o ON io.origin_city = o.city
+          JOIN move_matrix o ON io.origin_hub = o.hub
           CROSS JOIN move_matrix m
-          ORDER BY 活動_都市間距離_km ASC;`
+          ORDER BY 活動_拠点間距離_km ASC, m.hub ASC;`
       },
       {
-        title: "Step 3: 移動先1位（都市）の座標 → 滞在空間 大円距離ランキング（1位＝滞在先）",
+        title: "Step 3: 移動先1位（拠点）の座標 → 滞在空間 大円距離ランキング（1位＝滞在先）",
         highlightCount: 1,
         sql: `
-          WITH q AS (
-            SELECT SIGN(SUM(d.v_fp1)) AS q1, SIGN(SUM(d.v_fp2)) AS q2, SIGN(SUM(d.v_fp3)) AS q3,
-                   SIGN(SUM(d.v_fp4)) AS q4, SIGN(SUM(d.v_fp5)) AS q5, SIGN(SUM(d.v_fp6)) AS q6
-            FROM input_activity_words w JOIN activity_impression_dict d ON w.word = d.word
-          ),
+          WITH q AS (${ACT_Q_CTE}),
           p3_act AS (
-            SELECT a.shop, a.s_lat, a.s_lng
+            SELECT a.shop, a.s_lat, a.s_lng,
+                   ROUND(${ACT_SIM_EXPR}, 3) AS sim_act
             FROM activity_matrix a CROSS JOIN q
-            ORDER BY COALESCE(
-              1.0 * (a.fp1_温かい*q.q1+a.fp2_ワクワク*q.q2+a.fp3_おいしい*q.q3+a.fp4_癒される*q.q4+a.fp5_静か*q.q5+a.fp6_非日常*q.q6) /
-              NULLIF(SQRT(POW(a.fp1_温かい,2)+POW(a.fp2_ワクワク,2)+POW(a.fp3_おいしい,2)+POW(a.fp4_癒される,2)+POW(a.fp5_静か,2)+POW(a.fp6_非日常,2))
-              * SQRT(POW(q.q1,2)+POW(q.q2,2)+POW(q.q3,2)+POW(q.q4,2)+POW(q.q5,2)+POW(q.q6,2)), 0), 0
-            ) DESC, a.shop ASC LIMIT 1
+            ORDER BY sim_act DESC, a.shop ASC
+            LIMIT 1
           ),
           p3_move AS (
-            SELECT m.city AS dest_city, m.c_lat, m.c_lng
+            SELECT m.hub AS dest_hub, m.m_lat, m.m_lng
             FROM p3_act a CROSS JOIN move_matrix m
-            ORDER BY calc_distance_km(a.s_lat, a.s_lng, m.c_lat, m.c_lng) ASC LIMIT 1
+            ORDER BY calc_distance_km(a.s_lat, a.s_lng, m.m_lat, m.m_lng) ASC, m.hub ASC
+            LIMIT 1
           )
           SELECT
-            m.dest_city AS 基準移動先, s.hotel, s.w_time, s.cost,
-            ROUND(calc_distance_km(m.c_lat, m.c_lng, s.h_lat, s.h_lng), 2) AS dist_km
+            m.dest_hub AS 基準移動先, s.hotel, s.cost,
+            ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS dist_km
           FROM p3_move m CROSS JOIN stay_matrix s
-          ORDER BY dist_km ASC;`
+          ORDER BY dist_km ASC, s.hotel ASC;`
       }
     ],
     finalSql: `
       WITH origin_info AS (
-        SELECT m.city AS origin_city, m.c_lat AS o_lat, m.c_lng AS o_lng
-        FROM input_common_origin io JOIN move_matrix m ON io.origin_city = m.city
+        SELECT m.hub AS origin_hub, m.m_lat AS o_lat, m.m_lng AS o_lng
+        FROM input_common_origin io JOIN move_matrix m ON io.origin_hub = m.hub
       ),
-      q AS (
-        SELECT SIGN(SUM(d.v_fp1)) AS q1, SIGN(SUM(d.v_fp2)) AS q2, SIGN(SUM(d.v_fp3)) AS q3,
-               SIGN(SUM(d.v_fp4)) AS q4, SIGN(SUM(d.v_fp5)) AS q5, SIGN(SUM(d.v_fp6)) AS q6
-        FROM input_activity_words w JOIN activity_impression_dict d ON w.word = d.word
-      ),
+      q AS (${ACT_Q_CTE}),
       p3_act AS (
         SELECT a.verb, a.shop, a.s_lat, a.s_lng,
-          ROUND(COALESCE(
-            1.0 * (a.fp1_温かい*q.q1+a.fp2_ワクワク*q.q2+a.fp3_おいしい*q.q3+a.fp4_癒される*q.q4+a.fp5_静か*q.q5+a.fp6_非日常*q.q6) /
-            NULLIF(SQRT(POW(a.fp1_温かい,2)+POW(a.fp2_ワクワク,2)+POW(a.fp3_おいしい,2)+POW(a.fp4_癒される,2)+POW(a.fp5_静か,2)+POW(a.fp6_非日常,2))
-            * SQRT(POW(q.q1,2)+POW(q.q2,2)+POW(q.q3,2)+POW(q.q4,2)+POW(q.q5,2)+POW(q.q6,2)), 0), 0
-          ), 3) AS sim_score
+               ROUND(${ACT_SIM_EXPR}, 3) AS sim_score
         FROM activity_matrix a CROSS JOIN q
-        ORDER BY sim_score DESC, a.shop ASC LIMIT 1
+        ORDER BY sim_score DESC, a.shop ASC
+        LIMIT 1
       ),
       p3_move AS (
-        SELECT oi.origin_city, oi.o_lat, oi.o_lng, m.city AS dest_city, m.c_lat, m.c_lng,
+        SELECT oi.origin_hub, oi.o_lat, oi.o_lng, m.hub AS dest_hub, m.m_lat, m.m_lng,
                a.verb, a.shop, a.s_lat, a.s_lng, a.sim_score,
-               ROUND(calc_distance_km(a.s_lat, a.s_lng, m.c_lat, m.c_lng), 2) AS step2_dist_km
+               ROUND(calc_distance_km(a.s_lat, a.s_lng, m.m_lat, m.m_lng), 2) AS step2_dist_km
         FROM p3_act a CROSS JOIN origin_info oi CROSS JOIN move_matrix m
-        ORDER BY calc_distance_km(a.s_lat, a.s_lng, m.c_lat, m.c_lng) ASC LIMIT 1
+        ORDER BY calc_distance_km(a.s_lat, a.s_lng, m.m_lat, m.m_lng) ASC, m.hub ASC
+        LIMIT 1
       )
       SELECT
-        m.sim_score, m.origin_city, m.dest_city,
-        m.c_lat AS dest_lat, m.c_lng AS dest_lng,
-        ROUND(calc_distance_km(m.o_lat, m.o_lng, m.c_lat, m.c_lng), 1) AS move_dist_km,
-        s.hotel, s.cost, s.w_time,
+        m.sim_score, m.origin_hub, m.dest_hub,
+        m.m_lat AS dest_lat, m.m_lng AS dest_lng,
+        ROUND(calc_distance_km(m.o_lat, m.o_lng, m.m_lat, m.m_lng), 1) AS move_dist_km,
+        s.hotel, s.cost,
         s.h_lat AS stay_lat, s.h_lng AS stay_lng, m.step2_dist_km,
         m.verb, m.shop,
         m.s_lat AS act_lat, m.s_lng AS act_lng, NULL AS act_dist_km,
-        ROUND(calc_distance_km(m.c_lat, m.c_lng, s.h_lat, s.h_lng), 2) AS step3_dist_km
+        ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS step3_dist_km
       FROM p3_move m CROSS JOIN stay_matrix s
-      ORDER BY step3_dist_km ASC LIMIT 1;`
+      ORDER BY step3_dist_km ASC, s.hotel ASC
+      LIMIT 1;`
   },
 
   // パターン④（日帰り）：移動 → 活動（10km以内・上位5件）
@@ -722,69 +695,49 @@ const PATTERN_PIPELINES = {
       title: `Step 2（日帰り）: 移動先1位の座標 → 活動空間 大円距離抽出（${MAX_ACTIVITY_RADIUS_KM}km以内・上位${MAX_ACTIVITY_TOP_K}件）`,
       highlightCount: MAX_ACTIVITY_TOP_K,
       sql: `
-        WITH q AS (
-          SELECT SIGN(SUM(d.v_temp)) AS q_temp, SIGN(SUM(d.v_hum)) AS q_hum, SIGN(SUM(d.v_weather)) AS q_weather,
-                 SIGN(SUM(d.v_price)) AS q_price, SIGN(SUM(d.v_pop)) AS q_pop
-          FROM input_move_words w JOIN move_impression_dict d ON w.word = d.word
-        ),
+        WITH q AS (${MOVE_Q_CTE}),
+        x AS (${MOVE_X_CTE}),
         p4_move AS (
-          SELECT dest.city AS dest_city, dest.c_lat, dest.c_lng
-          FROM input_common_origin io JOIN move_matrix o ON io.origin_city = o.city
-          JOIN move_matrix dest ON dest.city <> o.city CROSS JOIN q
-          ORDER BY COALESCE(
-            1.0 * (SIGN(dest.temp-o.temp)*q.q_temp + SIGN(dest.hum-o.hum)*q.q_hum + SIGN(dest.weather-o.weather)*q.q_weather
-             + SIGN(dest.price-o.price)*q.q_price + SIGN(dest.pop-o.pop)*q.q_pop) /
-            NULLIF(SQRT(POW(SIGN(dest.temp-o.temp),2)+POW(SIGN(dest.hum-o.hum),2)+POW(SIGN(dest.weather-o.weather),2)
-                       +POW(SIGN(dest.price-o.price),2)+POW(SIGN(dest.pop-o.pop),2))
-            * SQRT(POW(q.q_temp,2)+POW(q.q_hum,2)+POW(q.q_weather,2)+POW(q.q_price,2)+POW(q.q_pop,2)), 0), 0
-          ) DESC, dest.city ASC LIMIT 1
+          SELECT x.dest_hub, x.m_lat, x.m_lng,
+                 ROUND(${MOVE_SIM_EXPR}, 3) AS sim_move
+          FROM x CROSS JOIN q
+          ORDER BY sim_move DESC, x.dest_hub ASC
+          LIMIT 1
         )
         SELECT
-          m.dest_city AS 基準移動先, a.shop, a.verb,
-          ROUND(calc_distance_km(m.c_lat, m.c_lng, a.s_lat, a.s_lng), 2) AS dist_km
+          m.dest_hub AS 基準移動先, a.shop, a.verb,
+          ROUND(calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng), 2) AS dist_km
         FROM p4_move m CROSS JOIN activity_matrix a
-        WHERE calc_distance_km(m.c_lat, m.c_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
+        WHERE calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
         ORDER BY dist_km ASC LIMIT ${MAX_ACTIVITY_TOP_K};`
     },
     finalSql: `
-      WITH origin_info AS (
-        SELECT m.city AS origin_city, m.c_lat AS o_lat, m.c_lng AS o_lng
-        FROM input_common_origin io JOIN move_matrix m ON io.origin_city = m.city
-      ),
-      q AS (
-        SELECT SIGN(SUM(d.v_temp)) AS q_temp, SIGN(SUM(d.v_hum)) AS q_hum, SIGN(SUM(d.v_weather)) AS q_weather,
-               SIGN(SUM(d.v_price)) AS q_price, SIGN(SUM(d.v_pop)) AS q_pop
-        FROM input_move_words w JOIN move_impression_dict d ON w.word = d.word
-      ),
+      WITH q AS (${MOVE_Q_CTE}),
+      x AS (${MOVE_X_CTE}),
       p4_move AS (
-        SELECT oi.origin_city, oi.o_lat, oi.o_lng, dest.city AS dest_city, dest.c_lat, dest.c_lng,
-          ROUND(COALESCE(
-            1.0 * (SIGN(dest.temp-o.temp)*q.q_temp + SIGN(dest.hum-o.hum)*q.q_hum + SIGN(dest.weather-o.weather)*q.q_weather
-             + SIGN(dest.price-o.price)*q.q_price + SIGN(dest.pop-o.pop)*q.q_pop) /
-            NULLIF(SQRT(POW(SIGN(dest.temp-o.temp),2)+POW(SIGN(dest.hum-o.hum),2)+POW(SIGN(dest.weather-o.weather),2)
-                       +POW(SIGN(dest.price-o.price),2)+POW(SIGN(dest.pop-o.pop),2))
-            * SQRT(POW(q.q_temp,2)+POW(q.q_hum,2)+POW(q.q_weather,2)+POW(q.q_price,2)+POW(q.q_pop,2)), 0), 0
-          ), 3) AS sim_score
-        FROM input_common_origin io JOIN move_matrix o ON io.origin_city = o.city
-        JOIN move_matrix dest ON dest.city <> o.city CROSS JOIN q CROSS JOIN origin_info oi
-        ORDER BY sim_score DESC, dest.city ASC LIMIT 1
+        SELECT
+          x.origin_hub, x.o_lat, x.o_lng, x.dest_hub, x.m_lat, x.m_lng,
+          ROUND(${MOVE_SIM_EXPR}, 3) AS sim_score
+        FROM x CROSS JOIN q
+        ORDER BY sim_score DESC, x.dest_hub ASC
+        LIMIT 1
       )
       SELECT
-        m.sim_score, m.origin_city, m.dest_city,
-        m.c_lat AS dest_lat, m.c_lng AS dest_lng,
-        ROUND(calc_distance_km(m.o_lat, m.o_lng, m.c_lat, m.c_lng), 1) AS move_dist_km,
-        NULL AS hotel, NULL AS cost, NULL AS w_time,
+        m.sim_score, m.origin_hub, m.dest_hub,
+        m.m_lat AS dest_lat, m.m_lng AS dest_lng,
+        ROUND(calc_distance_km(m.o_lat, m.o_lng, m.m_lat, m.m_lng), 1) AS move_dist_km,
+        NULL AS hotel, NULL AS cost,
         NULL AS stay_lat, NULL AS stay_lng, NULL AS step2_dist_km,
         a.verb, a.shop,
         a.s_lat AS act_lat, a.s_lng AS act_lng,
         CASE
-          WHEN a.shop IS NOT NULL THEN ROUND(calc_distance_km(m.c_lat, m.c_lng, a.s_lat, a.s_lng), 2)
+          WHEN a.shop IS NOT NULL THEN ROUND(calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng), 2)
           ELSE NULL
         END AS act_dist_km,
         NULL AS step3_dist_km
       FROM p4_move m
       LEFT JOIN activity_matrix a
-        ON calc_distance_km(m.c_lat, m.c_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
+        ON calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
       ORDER BY act_dist_km ASC
       LIMIT ${MAX_ACTIVITY_TOP_K};`
   }
@@ -801,7 +754,6 @@ function runRecommendation() {
   const validationEl = document.getElementById("validation-msg");
   validationEl.classList.add("hidden");
 
-  // 起点印象語の未選択チェック
   if ((patternKey === "p1" || patternKey === "p4") && inputs.moveWords.length === 0) {
     showValidationError("移動空間の印象語を1つ以上選択してください。");
     return;
@@ -821,7 +773,6 @@ function runRecommendation() {
       ? [...PATTERN_PIPELINES.p1.steps.slice(0, 3), pipeline.daytripStep2]
       : pipeline.steps;
 
-  // 最終結果と各ステップを実行
   const finalRows = queryRows(pipeline.finalSql);
   renderFinalResult(patternKey, pipeline, finalRows);
   renderMap(patternKey, pipeline, finalRows);
@@ -838,16 +789,15 @@ function renderFinalResult(patternKey, pipeline, rows) {
   const area = document.getElementById("result-area");
   const row = rows[0] || null;
   if (!row) {
-    area.innerHTML = `<p class="validation-msg">条件に一致する候補が見つかりませんでした（滞在空間の徒歩・料金フィルタ条件を緩めて再実行してください）。</p>`;
+    area.innerHTML = `<p class="validation-msg">条件に一致する候補が見つかりませんでした（滞在空間の料金フィルタ条件を緩めて再実行してください）。</p>`;
     return;
   }
 
-  // パターンごとにカードの並び順を遷移順に揃える
   const moveCard = `
     <div class="space-card ${pipeline.originSpace === "move" ? "is-origin-space" : ""}">
       <div class="space-tag">移動空間 ${pipeline.originSpace === "move" ? "（起点・正規化内積）" : "（大円距離遷移）"}</div>
-      <div class="space-main">${escapeHtml(row.origin_city)} → ${escapeHtml(row.dest_city)}</div>
-      <p class="space-meta">都市間移動距離：${row.move_dist_km} km</p>
+      <div class="space-main">${escapeHtml(row.origin_hub)} → ${escapeHtml(row.dest_hub)}</div>
+      <p class="space-meta">拠点間移動距離：${row.move_dist_km} km</p>
     </div>`;
 
   const stayCard = pipeline.isDaytrip
@@ -861,10 +811,9 @@ function renderFinalResult(patternKey, pipeline, rows) {
     <div class="space-card ${pipeline.originSpace === "stay" ? "is-origin-space" : ""}">
       <div class="space-tag">滞在空間 ${pipeline.originSpace === "stay" ? "（起点・フィルタ＋正規化内積）" : "（大円距離遷移）"}</div>
       <div class="space-main">${escapeHtml(row.hotel)}</div>
-      <p class="space-meta">料金：${Number(row.cost).toLocaleString()} 円 ／ 駅徒歩：${row.w_time} 分</p>
+      <p class="space-meta">料金：${Number(row.cost).toLocaleString()} 円</p>
     </div>`;
 
-  // 活動空間カード：③（起点）は1件表示、①②④（距離遷移）は10km以内・上位5件をテキスト出力
   let actCard = "";
   const actSpots = rows.filter((r) => r.shop != null);
 
@@ -978,7 +927,6 @@ function renderMap(patternKey, pipeline, rows) {
   mapLayerGroup.clearLayers();
   const boundsPoints = [];
 
-  // 1. 宿泊施設（青ピン：#2563eb）
   if (!pipeline.isDaytrip && row.stay_lat != null && row.stay_lng != null) {
     const stayLatLng = [Number(row.stay_lat), Number(row.stay_lng)];
     boundsPoints.push(stayLatLng);
@@ -989,11 +937,10 @@ function renderMap(patternKey, pipeline, rows) {
     });
     stayMarker.bindPopup(`
       <strong>【滞在空間】${escapeHtml(row.hotel)}</strong><br/>
-      料金：${Number(row.cost).toLocaleString()} 円 ／ 駅徒歩：${row.w_time} 分
+      料金：${Number(row.cost).toLocaleString()} 円
     `);
     stayMarker.addTo(mapLayerGroup);
 
-    // パターン①・②では宿泊施設から半径10kmの探索円を描画
     if (patternKey === "p1" || patternKey === "p2") {
       L.circle(stayLatLng, {
         radius: MAX_ACTIVITY_RADIUS_KM * 1000,
@@ -1006,7 +953,6 @@ function renderMap(patternKey, pipeline, rows) {
     }
   }
 
-  // 2. 移動先都市（緑ピン：#16a34a）※全パターンで表示
   if (row.dest_lat != null && row.dest_lng != null) {
     const cityLatLng = [Number(row.dest_lat), Number(row.dest_lng)];
     boundsPoints.push(cityLatLng);
@@ -1016,12 +962,11 @@ function renderMap(patternKey, pipeline, rows) {
       zIndexOffset: 300
     });
     cityMarker.bindPopup(`
-      <strong>【移動空間】${escapeHtml(row.dest_city)}</strong><br/>
-      出発地（${escapeHtml(row.origin_city)}）からの移動距離：${row.move_dist_km} km
+      <strong>【移動空間】${escapeHtml(row.dest_hub)}</strong><br/>
+      出発地（${escapeHtml(row.origin_hub)}）からの移動距離：${row.move_dist_km} km
     `);
     cityMarker.addTo(mapLayerGroup);
 
-    // 日帰り(p4)では移動先都市から半径10kmの探索円を描画
     if (patternKey === "p4") {
       L.circle(cityLatLng, {
         radius: MAX_ACTIVITY_RADIUS_KM * 1000,
@@ -1034,7 +979,6 @@ function renderMap(patternKey, pipeline, rows) {
     }
   }
 
-  // 3. 観光スポット（赤ピン：#dc2626）※①②④は近い順1〜5の番号付き、③は1件
   const actSpots = rows.filter((r) => r.shop != null && r.act_lat != null && r.act_lng != null);
   actSpots.forEach((spot, idx) => {
     const actLatLng = [Number(spot.act_lat), Number(spot.act_lng)];
@@ -1057,7 +1001,6 @@ function renderMap(patternKey, pipeline, rows) {
     actMarker.addTo(mapLayerGroup);
   });
 
-  // 地図サイズ再計算＆全ピンが画面内に収まるようズーム調整
   setTimeout(() => {
     leafletMap.invalidateSize();
     if (boundsPoints.length === 1) {
