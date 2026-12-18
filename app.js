@@ -890,7 +890,7 @@ function renderFinalResult(patternKey, pipeline, rows) {
     actCard = `
       <div class="space-card">
         <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：${actSpots.length}件）</div>
-        <ul style="list-style: none; margin: 8px 0 0 0; padding: 0;">
+        <ul style="list-style: none; margin: 8px 0 0 0; padding: 0 6px 0 0; max-height: 260px; overflow-y: auto;">
           ${spotListHtml}
         </ul>
       </div>`;
@@ -914,7 +914,7 @@ function renderFinalResult(patternKey, pipeline, rows) {
         ${rightBadgeHtml}
       </div>
     </div>
-    <div class="plan-flow">${orderedCards}</div>`;
+    <div class="plan-flow plan-flow--no-arrows">${orderedCards}</div>`;
 }
 
 // ============================================================
@@ -1129,5 +1129,21 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 }
+
+
+// 矢印非表示・カード内スクロール用の最小スタイル補正
+(function injectUiTweaks() {
+  if (document.getElementById("ui-tweaks-style")) return;
+  const style = document.createElement("style");
+  style.id = "ui-tweaks-style";
+  style.textContent = `
+    .plan-flow--no-arrows { gap: 16px; }
+    .plan-flow--no-arrows .space-card::before,
+    .plan-flow--no-arrows .space-card::after { content: none !important; display: none !important; }
+    .plan-flow--no-arrows > .flow-arrow,
+    .plan-flow--no-arrows > .arrow { display: none !important; }
+  `;
+  document.head.appendChild(style);
+})();
 
 document.addEventListener("DOMContentLoaded", initApp);
