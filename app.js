@@ -366,8 +366,8 @@ const PATTERN_PIPELINES = {
           ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC;`
       },
       {
-        title: `Step 3: 滞在先1位の座標 → 活動空間 大円距離抽出（${ACTIVITY_RADIUS_KM}km以内・半径${ACTIVITY_RADIUS_KM}km以内）`,
-        highlightCount: MAX_ACTIVITY_TOP_K,
+        title: `Step 3: 滞在先1位の座標 → 活動空間 大円距離抽出（半径${ACTIVITY_RADIUS_KM}km以内・全件）`,
+        highlightCount: 999,
         sql: `
           WITH q AS (${MOVE_Q_CTE}),
           x AS (${MOVE_X_CTE}),
@@ -487,8 +487,8 @@ const PATTERN_PIPELINES = {
           ORDER BY COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0) DESC, cost ASC, hotel ASC;`
       },
       {
-        title: `Step 2: 滞在先1位の座標 → 活動空間 大円距離抽出（${ACTIVITY_RADIUS_KM}km以内・半径${ACTIVITY_RADIUS_KM}km以内）`,
-        highlightCount: MAX_ACTIVITY_TOP_K,
+        title: `Step 2: 滞在先1位の座標 → 活動空間 大円距離抽出（半径${ACTIVITY_RADIUS_KM}km以内・全件）`,
+        highlightCount: 999,
         sql: `
           WITH q AS (${STAY_Q_CTE}),
           p2_stay AS (
@@ -566,7 +566,6 @@ const PATTERN_PIPELINES = {
         FROM p2_stay s CROSS JOIN activity_matrix a
         WHERE calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
         ORDER BY raw_dist_km ASC, a.shop ASC
-        LIMIT ${MAX_ACTIVITY_TOP_K}
       ),
       p2_ref AS (
         SELECT
@@ -724,8 +723,8 @@ const PATTERN_PIPELINES = {
     isDaytrip: true,
     steps: [],
     daytripStep2: {
-      title: `Step 2（日帰り）: 移動先1位の座標 → 活動空間 大円距離抽出（${ACTIVITY_RADIUS_KM}km以内・半径${ACTIVITY_RADIUS_KM}km以内）`,
-      highlightCount: MAX_ACTIVITY_TOP_K,
+      title: `Step 2（日帰り）: 移動先1位の座標 → 活動空間 大円距離抽出（半径${ACTIVITY_RADIUS_KM}km以内・全件）`,
+      highlightCount: 999,
       sql: `
         WITH q AS (${MOVE_Q_CTE}),
         x AS (${MOVE_X_CTE}),
@@ -741,8 +740,7 @@ const PATTERN_PIPELINES = {
           ROUND(calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng), 2) AS dist_km
         FROM p4_move m CROSS JOIN activity_matrix a
         WHERE calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
-        ORDER BY calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) ASC, a.shop ASC
-        LIMIT ${MAX_ACTIVITY_TOP_K};`
+        ORDER BY calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) ASC, a.shop ASC;`
     },
     finalSql: `
       WITH q AS (${MOVE_Q_CTE}),
