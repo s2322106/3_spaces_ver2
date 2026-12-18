@@ -4,7 +4,7 @@
 const DATA_SQL_PATH = "./data.sql";
 const SQL_WASM_CDN  = "https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/";
 
-// システム定数：活動空間への距離遷移における探索上限（km）と最大表示件数
+// システム定数：活動空間・滞在空間の距離遷移における探索上限（km）と最大表示件数
 const MAX_ACTIVITY_RADIUS_KM = 10.0;
 const MAX_ACTIVITY_TOP_K     = 5;
 
@@ -14,15 +14,36 @@ const DEFAULT_STATE = {
   moveWords: ["寒い", "安い"],
   stayFilter: { maxCost: 10000 },
   stayWords: ["ゆったりした", "機能的"],
-  activityWords: ["温かい", "ワクワクする", "おいしい", "非日常"]
+  activityWords: ["ご当地の", "おいしい", "ワクワクする"]
 };
+
+// 活動空間17軸（data.sql の activity_matrix と同一順）
+const ACT_FP_COLS = [
+  "fp1_海が近い",
+  "fp2_軽食が食べられる",
+  "fp3_おいしい",
+  "fp4_ご当地の",
+  "fp5_和風な",
+  "fp6_体験型の",
+  "fp7_歴史的な建物",
+  "fp8_華やかな",
+  "fp9_癒される",
+  "fp10_ワクワクする",
+  "fp11_落ち着く",
+  "fp12_お酒が楽しめる",
+  "fp13_下町の・レトロな",
+  "fp14_学べる",
+  "fp15_自然・緑が多い",
+  "fp16_高級感のある",
+  "fp17_眺望・景色が良い"
+];
 
 let db = null;
 let leafletMap = null;
 let mapLayerGroup = null;
 
 // ============================================================
-// 共通SQL部品（移動6軸・滞在9軸・活動6軸）
+// 共通SQL部品（移動6軸・滞在9軸・活動17軸）
 // ============================================================
 const MOVE_X_TEMP    = "CASE WHEN (dest.temp - o.temp) >= 5.0 THEN 1 WHEN (dest.temp - o.temp) <= -5.0 THEN -1 ELSE 0 END";
 const MOVE_X_HUM     = "CASE WHEN (dest.hum - o.hum) >= 15 THEN 1 WHEN (dest.hum - o.hum) <= -15 THEN -1 ELSE 0 END";
@@ -82,18 +103,13 @@ const STAY_SIM_EXPR = `COALESCE(1.0 * ${STAY_DOT_EXPR} / NULLIF(${STAY_NORM_X_EX
 
 const ACT_Q_CTE = `
   SELECT
-    SIGN(COALESCE(SUM(d.v_fp1), 0)) AS q1,
-    SIGN(COALESCE(SUM(d.v_fp2), 0)) AS q2,
-    SIGN(COALESCE(SUM(d.v_fp3), 0)) AS q3,
-    SIGN(COALESCE(SUM(d.v_fp4), 0)) AS q4,
-    SIGN(COALESCE(SUM(d.v_fp5), 0)) AS q5,
-    SIGN(COALESCE(SUM(d.v_fp6), 0)) AS q6
+    ${ACT_FP_COLS.map((_, i) => `SIGN(COALESCE(SUM(d.v_fp${i + 1}), 0)) AS q${i + 1}`).join(",\n    ")}
   FROM input_activity_words w
   JOIN activity_impression_dict d ON w.word = d.word`;
 
-const ACT_DOT_EXPR = `(a."fp1_温かい"*q.q1 + a."fp2_ワクワク"*q.q2 + a."fp3_おいしい"*q.q3 + a."fp4_癒される"*q.q4 + a."fp5_静か"*q.q5 + a."fp6_非日常"*q.q6)`;
-const ACT_NORM_X_EXPR = `SQRT(POW(a."fp1_温かい",2) + POW(a."fp2_ワクワク",2) + POW(a."fp3_おいしい",2) + POW(a."fp4_癒される",2) + POW(a."fp5_静か",2) + POW(a."fp6_非日常",2))`;
-const ACT_NORM_Q_EXPR = `SQRT(POW(q.q1,2) + POW(q.q2,2) + POW(q.q3,2) + POW(q.q4,2) + POW(q.q5,2) + POW(q.q6,2))`;
+const ACT_DOT_EXPR = `(${ACT_FP_COLS.map((col, i) => `a."${col}"*q.q${i + 1}`).join(" + ")})`;
+const ACT_NORM_X_EXPR = `SQRT(${ACT_FP_COLS.map((col) => `POW(a."${col}",2)`).join(" + ")})`;
+const ACT_NORM_Q_EXPR = `SQRT(${ACT_FP_COLS.map((_, i) => `POW(q.q${i + 1},2)`).join(" + ")})`;
 const ACT_SIM_EXPR = `COALESCE(1.0 * ${ACT_DOT_EXPR} / NULLIF(${ACT_NORM_X_EXPR} * ${ACT_NORM_Q_EXPR}, 0), 0)`;
 
 // ============================================================
@@ -274,7 +290,7 @@ function syncInputsToDB() {
 // 各パターンのSQL定義（①②④は10km以内かつ上位5件、③は1対1対応）
 // ============================================================
 const PATTERN_PIPELINES = {
-  // パターン①：移動 → 滞在 → 活動（10km以内・上位5件）
+  // パターン①：移動 → 滞在（10km以内） → 活動（10km以内・上位5件）
   p1: {
     label: "① 移動 → 滞在 → 活動",
     originSpace: "move",
@@ -326,26 +342,28 @@ const PATTERN_PIPELINES = {
             ROUND(norm_x * norm_q, 3) AS 分母,
             ROUND(COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0), 3) AS sim_move
           FROM calc
-          ORDER BY sim_move DESC, dest_hub ASC;`
+          ORDER BY COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0) DESC, dest_hub ASC;`
       },
       {
-        title: "Step 2: 移動先1位の座標 → 滞在空間 大円距離ランキング（1位＝滞在先）",
+        title: `Step 2: 移動先1位の座標 → 滞在空間 大円距離ランキング（${MAX_ACTIVITY_RADIUS_KM}km以内・1位＝滞在先）`,
         highlightCount: 1,
         sql: `
           WITH q AS (${MOVE_Q_CTE}),
           x AS (${MOVE_X_CTE}),
           p1_move AS (
             SELECT x.dest_hub, x.m_lat, x.m_lng,
-                   ROUND(${MOVE_SIM_EXPR}, 3) AS sim_move
+                   ${MOVE_SIM_EXPR} AS raw_sim
             FROM x CROSS JOIN q
-            ORDER BY sim_move DESC, x.dest_hub ASC
+            ORDER BY raw_sim DESC, x.dest_hub ASC
             LIMIT 1
           )
           SELECT
             m.dest_hub AS 基準移動先, s.hotel, s.cost,
             ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS dist_km
-          FROM p1_move m CROSS JOIN stay_matrix s
-          ORDER BY dist_km ASC, s.hotel ASC;`
+          FROM p1_move m
+          JOIN stay_matrix s
+            ON calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
+          ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC;`
       },
       {
         title: `Step 3: 滞在先1位の座標 → 活動空間 大円距離抽出（${MAX_ACTIVITY_RADIUS_KM}km以内・上位${MAX_ACTIVITY_TOP_K}件）`,
@@ -355,14 +373,16 @@ const PATTERN_PIPELINES = {
           x AS (${MOVE_X_CTE}),
           p1_move AS (
             SELECT x.dest_hub, x.m_lat, x.m_lng,
-                   ROUND(${MOVE_SIM_EXPR}, 3) AS sim_move
+                   ${MOVE_SIM_EXPR} AS raw_sim
             FROM x CROSS JOIN q
-            ORDER BY sim_move DESC, x.dest_hub ASC
+            ORDER BY raw_sim DESC, x.dest_hub ASC
             LIMIT 1
           ),
           p1_stay AS (
             SELECT s.hotel, s.h_lat, s.h_lng
-            FROM p1_move m CROSS JOIN stay_matrix s
+            FROM p1_move m
+            JOIN stay_matrix s
+              ON calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
             ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
             LIMIT 1
           )
@@ -371,7 +391,8 @@ const PATTERN_PIPELINES = {
             ROUND(calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng), 2) AS dist_km
           FROM p1_stay s CROSS JOIN activity_matrix a
           WHERE calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
-          ORDER BY dist_km ASC LIMIT ${MAX_ACTIVITY_TOP_K};`
+          ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC, a.shop ASC
+          LIMIT ${MAX_ACTIVITY_TOP_K};`
       }
     ],
     finalSql: `
@@ -380,16 +401,21 @@ const PATTERN_PIPELINES = {
       p1_move AS (
         SELECT
           x.origin_hub, x.o_lat, x.o_lng, x.dest_hub, x.m_lat, x.m_lng,
+          ${MOVE_SIM_EXPR} AS raw_sim,
           ROUND(${MOVE_SIM_EXPR}, 3) AS sim_score
         FROM x CROSS JOIN q
-        ORDER BY sim_score DESC, x.dest_hub ASC
+        ORDER BY raw_sim DESC, x.dest_hub ASC
         LIMIT 1
       ),
       p1_stay AS (
         SELECT m.*, s.hotel, s.cost, s.h_lat, s.h_lng,
                ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS step2_dist_km
-        FROM p1_move m CROSS JOIN stay_matrix s
-        ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
+        FROM p1_move m
+        LEFT JOIN stay_matrix s
+          ON calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
+        ORDER BY CASE WHEN s.hotel IS NULL THEN 1 ELSE 0 END ASC,
+                 calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC,
+                 s.hotel ASC
         LIMIT 1
       )
       SELECT
@@ -407,8 +433,11 @@ const PATTERN_PIPELINES = {
         NULL AS step3_dist_km
       FROM p1_stay s
       LEFT JOIN activity_matrix a
-        ON calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
-      ORDER BY act_dist_km ASC
+        ON s.h_lat IS NOT NULL
+       AND calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
+      ORDER BY CASE WHEN a.shop IS NULL THEN 1 ELSE 0 END ASC,
+               calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC,
+               a.shop ASC
       LIMIT ${MAX_ACTIVITY_TOP_K};`
   },
 
@@ -457,7 +486,7 @@ const PATTERN_PIPELINES = {
             ROUND(norm_x * norm_q, 3) AS 分母,
             ROUND(COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0), 3) AS sim_stay
           FROM calc
-          ORDER BY sim_stay DESC, cost ASC, hotel ASC;`
+          ORDER BY COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0) DESC, cost ASC, hotel ASC;`
       },
       {
         title: `Step 2: 滞在先1位の座標 → 活動空間 大円距離抽出（${MAX_ACTIVITY_RADIUS_KM}km以内・上位${MAX_ACTIVITY_TOP_K}件）`,
@@ -466,10 +495,10 @@ const PATTERN_PIPELINES = {
           WITH q AS (${STAY_Q_CTE}),
           p2_stay AS (
             SELECT s.hotel, s.h_lat, s.h_lng,
-                   ROUND(${STAY_SIM_EXPR}, 3) AS sim_stay
+                   ${STAY_SIM_EXPR} AS raw_sim
             FROM stay_matrix s CROSS JOIN input_stay_filter f CROSS JOIN q
             WHERE s.cost <= f.max_cost
-            ORDER BY sim_stay DESC, s.cost ASC, s.hotel ASC
+            ORDER BY raw_sim DESC, s.cost ASC, s.hotel ASC
             LIMIT 1
           )
           SELECT
@@ -477,7 +506,8 @@ const PATTERN_PIPELINES = {
             ROUND(calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng), 2) AS dist_km
           FROM p2_stay s CROSS JOIN activity_matrix a
           WHERE calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
-          ORDER BY dist_km ASC LIMIT ${MAX_ACTIVITY_TOP_K};`
+          ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC, a.shop ASC
+          LIMIT ${MAX_ACTIVITY_TOP_K};`
       },
       {
         title: "Step 3: 活動場所1位の座標 → 移動空間（拠点）大円距離ランキング（1位＝移動先）",
@@ -486,17 +516,17 @@ const PATTERN_PIPELINES = {
           WITH q AS (${STAY_Q_CTE}),
           p2_stay AS (
             SELECT s.hotel, s.h_lat, s.h_lng,
-                   ROUND(${STAY_SIM_EXPR}, 3) AS sim_stay
+                   ${STAY_SIM_EXPR} AS raw_sim
             FROM stay_matrix s CROSS JOIN input_stay_filter f CROSS JOIN q
             WHERE s.cost <= f.max_cost
-            ORDER BY sim_stay DESC, s.cost ASC, s.hotel ASC
+            ORDER BY raw_sim DESC, s.cost ASC, s.hotel ASC
             LIMIT 1
           ),
           p2_act AS (
             SELECT a.shop, a.s_lat, a.s_lng
             FROM p2_stay s CROSS JOIN activity_matrix a
             WHERE calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
-            ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC
+            ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC, a.shop ASC
             LIMIT 1
           ),
           p2_ref AS (
@@ -514,7 +544,7 @@ const PATTERN_PIPELINES = {
           CROSS JOIN input_common_origin io
           JOIN move_matrix o ON io.origin_hub = o.hub
           CROSS JOIN move_matrix m
-          ORDER BY 基準_拠点間距離_km ASC, m.hub ASC;`
+          ORDER BY calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng) ASC, m.hub ASC;`
       }
     ],
     finalSql: `
@@ -525,30 +555,33 @@ const PATTERN_PIPELINES = {
       q AS (${STAY_Q_CTE}),
       p2_stay AS (
         SELECT s.hotel, s.cost, s.h_lat, s.h_lng,
+               ${STAY_SIM_EXPR} AS raw_sim,
                ROUND(${STAY_SIM_EXPR}, 3) AS sim_score
         FROM stay_matrix s CROSS JOIN input_stay_filter f CROSS JOIN q
         WHERE s.cost <= f.max_cost
-        ORDER BY sim_score DESC, s.cost ASC, s.hotel ASC
+        ORDER BY raw_sim DESC, s.cost ASC, s.hotel ASC
         LIMIT 1
       ),
       p2_acts AS (
         SELECT a.verb, a.shop, a.s_lat, a.s_lng,
+               calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) AS raw_dist_km,
                ROUND(calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng), 2) AS act_dist_km
         FROM p2_stay s CROSS JOIN activity_matrix a
         WHERE calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
-        ORDER BY act_dist_km ASC LIMIT ${MAX_ACTIVITY_TOP_K}
+        ORDER BY raw_dist_km ASC, a.shop ASC
+        LIMIT ${MAX_ACTIVITY_TOP_K}
       ),
       p2_ref AS (
         SELECT
-          COALESCE((SELECT s_lat FROM p2_acts ORDER BY act_dist_km ASC LIMIT 1), s.h_lat) AS ref_lat,
-          COALESCE((SELECT s_lng FROM p2_acts ORDER BY act_dist_km ASC LIMIT 1), s.h_lng) AS ref_lng
+          COALESCE((SELECT s_lat FROM p2_acts ORDER BY raw_dist_km ASC, shop ASC LIMIT 1), s.h_lat) AS ref_lat,
+          COALESCE((SELECT s_lng FROM p2_acts ORDER BY raw_dist_km ASC, shop ASC LIMIT 1), s.h_lng) AS ref_lng
         FROM p2_stay s
       ),
       p2_move AS (
         SELECT m.hub AS dest_hub, m.m_lat, m.m_lng,
                ROUND(calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng), 2) AS step3_dist_km
         FROM p2_ref r CROSS JOIN move_matrix m
-        ORDER BY step3_dist_km ASC, m.hub ASC
+        ORDER BY calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng) ASC, m.hub ASC
         LIMIT 1
       )
       SELECT
@@ -564,7 +597,8 @@ const PATTERN_PIPELINES = {
       CROSS JOIN origin_info oi
       CROSS JOIN p2_move m
       LEFT JOIN p2_acts a ON 1 = 1
-      ORDER BY a.act_dist_km ASC;`
+      ORDER BY CASE WHEN a.shop IS NULL THEN 1 ELSE 0 END ASC,
+               a.raw_dist_km ASC, a.shop ASC;`
   },
 
   // パターン③：活動 → 移動 → 滞在（1対1対応）
@@ -601,7 +635,7 @@ const PATTERN_PIPELINES = {
             ROUND(norm_x * norm_q, 3) AS 分母,
             ROUND(COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0), 3) AS sim_act
           FROM calc
-          ORDER BY sim_act DESC, shop ASC;`
+          ORDER BY COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0) DESC, shop ASC;`
       },
       {
         title: "Step 2: 活動場所1位の座標 → 移動空間（拠点）大円距離ランキング（1位＝移動先）",
@@ -610,9 +644,9 @@ const PATTERN_PIPELINES = {
           WITH q AS (${ACT_Q_CTE}),
           p3_act AS (
             SELECT a.shop, a.s_lat, a.s_lng,
-                   ROUND(${ACT_SIM_EXPR}, 3) AS sim_act
+                   ${ACT_SIM_EXPR} AS raw_sim
             FROM activity_matrix a CROSS JOIN q
-            ORDER BY sim_act DESC, a.shop ASC
+            ORDER BY raw_sim DESC, a.shop ASC
             LIMIT 1
           )
           SELECT
@@ -623,7 +657,7 @@ const PATTERN_PIPELINES = {
           CROSS JOIN input_common_origin io
           JOIN move_matrix o ON io.origin_hub = o.hub
           CROSS JOIN move_matrix m
-          ORDER BY 活動_拠点間距離_km ASC, m.hub ASC;`
+          ORDER BY calc_distance_km(a.s_lat, a.s_lng, m.m_lat, m.m_lng) ASC, m.hub ASC;`
       },
       {
         title: "Step 3: 移動先1位（拠点）の座標 → 滞在空間 大円距離ランキング（1位＝滞在先）",
@@ -632,9 +666,9 @@ const PATTERN_PIPELINES = {
           WITH q AS (${ACT_Q_CTE}),
           p3_act AS (
             SELECT a.shop, a.s_lat, a.s_lng,
-                   ROUND(${ACT_SIM_EXPR}, 3) AS sim_act
+                   ${ACT_SIM_EXPR} AS raw_sim
             FROM activity_matrix a CROSS JOIN q
-            ORDER BY sim_act DESC, a.shop ASC
+            ORDER BY raw_sim DESC, a.shop ASC
             LIMIT 1
           ),
           p3_move AS (
@@ -647,7 +681,7 @@ const PATTERN_PIPELINES = {
             m.dest_hub AS 基準移動先, s.hotel, s.cost,
             ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS dist_km
           FROM p3_move m CROSS JOIN stay_matrix s
-          ORDER BY dist_km ASC, s.hotel ASC;`
+          ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC;`
       }
     ],
     finalSql: `
@@ -658,9 +692,10 @@ const PATTERN_PIPELINES = {
       q AS (${ACT_Q_CTE}),
       p3_act AS (
         SELECT a.verb, a.shop, a.s_lat, a.s_lng,
+               ${ACT_SIM_EXPR} AS raw_sim,
                ROUND(${ACT_SIM_EXPR}, 3) AS sim_score
         FROM activity_matrix a CROSS JOIN q
-        ORDER BY sim_score DESC, a.shop ASC
+        ORDER BY raw_sim DESC, a.shop ASC
         LIMIT 1
       ),
       p3_move AS (
@@ -681,7 +716,7 @@ const PATTERN_PIPELINES = {
         m.s_lat AS act_lat, m.s_lng AS act_lng, NULL AS act_dist_km,
         ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS step3_dist_km
       FROM p3_move m CROSS JOIN stay_matrix s
-      ORDER BY step3_dist_km ASC, s.hotel ASC
+      ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
       LIMIT 1;`
   },
 
@@ -699,9 +734,9 @@ const PATTERN_PIPELINES = {
         x AS (${MOVE_X_CTE}),
         p4_move AS (
           SELECT x.dest_hub, x.m_lat, x.m_lng,
-                 ROUND(${MOVE_SIM_EXPR}, 3) AS sim_move
+                 ${MOVE_SIM_EXPR} AS raw_sim
           FROM x CROSS JOIN q
-          ORDER BY sim_move DESC, x.dest_hub ASC
+          ORDER BY raw_sim DESC, x.dest_hub ASC
           LIMIT 1
         )
         SELECT
@@ -709,7 +744,8 @@ const PATTERN_PIPELINES = {
           ROUND(calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng), 2) AS dist_km
         FROM p4_move m CROSS JOIN activity_matrix a
         WHERE calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
-        ORDER BY dist_km ASC LIMIT ${MAX_ACTIVITY_TOP_K};`
+        ORDER BY calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) ASC, a.shop ASC
+        LIMIT ${MAX_ACTIVITY_TOP_K};`
     },
     finalSql: `
       WITH q AS (${MOVE_Q_CTE}),
@@ -717,9 +753,10 @@ const PATTERN_PIPELINES = {
       p4_move AS (
         SELECT
           x.origin_hub, x.o_lat, x.o_lng, x.dest_hub, x.m_lat, x.m_lng,
+          ${MOVE_SIM_EXPR} AS raw_sim,
           ROUND(${MOVE_SIM_EXPR}, 3) AS sim_score
         FROM x CROSS JOIN q
-        ORDER BY sim_score DESC, x.dest_hub ASC
+        ORDER BY raw_sim DESC, x.dest_hub ASC
         LIMIT 1
       )
       SELECT
@@ -738,7 +775,9 @@ const PATTERN_PIPELINES = {
       FROM p4_move m
       LEFT JOIN activity_matrix a
         ON calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) <= ${MAX_ACTIVITY_RADIUS_KM}
-      ORDER BY act_dist_km ASC
+      ORDER BY CASE WHEN a.shop IS NULL THEN 1 ELSE 0 END ASC,
+               calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) ASC,
+               a.shop ASC
       LIMIT ${MAX_ACTIVITY_TOP_K};`
   }
 };
@@ -773,10 +812,15 @@ function runRecommendation() {
       ? [...PATTERN_PIPELINES.p1.steps.slice(0, 3), pipeline.daytripStep2]
       : pipeline.steps;
 
-  const finalRows = queryRows(pipeline.finalSql);
-  renderFinalResult(patternKey, pipeline, finalRows);
-  renderMap(patternKey, pipeline, finalRows);
-  renderTraceTables(traceSteps);
+  try {
+    const finalRows = queryRows(pipeline.finalSql);
+    renderFinalResult(patternKey, pipeline, finalRows);
+    renderMap(patternKey, pipeline, finalRows);
+    renderTraceTables(traceSteps);
+  } catch (err) {
+    showValidationError(`SQL実行エラー: ${err.message}`);
+    console.error(err);
+  }
 }
 
 function showValidationError(msg) {
@@ -807,7 +851,14 @@ function renderFinalResult(patternKey, pipeline, rows) {
       <div class="space-main">日帰り（宿泊なし）</div>
       <p class="space-meta">移動先座標から活動空間へ直接遷移</p>
     </div>`
-    : `
+    : row.hotel == null
+      ? `
+    <div class="space-card">
+      <div class="space-tag">滞在空間（大円距離遷移・${MAX_ACTIVITY_RADIUS_KM}km以内：0件）</div>
+      <div class="space-main">該当宿泊施設なし</div>
+      <p class="space-meta">基準地点から ${MAX_ACTIVITY_RADIUS_KM} km 以内に登録宿泊施設がありません。</p>
+    </div>`
+      : `
     <div class="space-card ${pipeline.originSpace === "stay" ? "is-origin-space" : ""}">
       <div class="space-tag">滞在空間 ${pipeline.originSpace === "stay" ? "（起点・フィルタ＋正規化内積）" : "（大円距離遷移）"}</div>
       <div class="space-main">${escapeHtml(row.hotel)}</div>
@@ -859,7 +910,7 @@ function renderFinalResult(patternKey, pipeline, rows) {
   const rightBadgeHtml =
     patternKey === "p1" || patternKey === "p4"
       ? `<span class="badge">活動スポット：${actSpots.length}件（${MAX_ACTIVITY_RADIUS_KM}km以内）</span>`
-      : `<span class="badge">最終遷移距離：${row.step3_dist_km} km</span>`;
+      : `<span class="badge">最終遷移距離：${row.step3_dist_km != null ? `${row.step3_dist_km} km` : "-"}</span>`;
 
   area.innerHTML = `
     <div class="plan-header">
