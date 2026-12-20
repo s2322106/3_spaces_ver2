@@ -4,10 +4,11 @@
 const DATA_SQL_PATH = "./data.sql";
 const SQL_WASM_CDN  = "https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/";
 
-// システム定数：活動空間・滞在空間の距離遷移における探索上限（km）と最大表示件数
+// システム定数：距離遷移の探索上限（km）と最大表示件数
 const ACTIVITY_RADIUS_KM = 2.0;
 const MAX_ACTIVITY_RADIUS_KM = ACTIVITY_RADIUS_KM; // 後方互換エイリアス
-const STAY_TOP_K = 5; // パターン①：移動先から近い順に抽出する宿泊施設の上位件数
+const STAY_TOP_K = 5; // パターン①・③：移動先から近い順に抽出する宿泊施設の上位件数
+const ACT_TOP_K  = 5; // パターン③：活動空間（起点）の類似度上位件数
 
 const DEFAULT_STATE = {
   originHub: "東京駅",
@@ -624,7 +625,7 @@ const PATTERN_PIPELINES = {
                a.raw_dist_km ASC, a.shop ASC;`
   },
 
-  // パターン③：活動 → 移動 → 滞在（半径2km以内・全件）
+  // パターン③：活動（上位5件） → 移動 → 滞在（近い順・上位5件）
   p3: {
     label: "③ 活動 → 移動 → 滞在",
     originSpace: "activity",
@@ -638,8 +639,8 @@ const PATTERN_PIPELINES = {
           FROM q;`
       },
       {
-        title: "Step 1b: 活動空間 正規化内積ランキング（1位＝活動先）",
-        highlightCount: 1,
+        title: `Step 1b: 活動空間 正規化内積ランキング（上位${ACT_TOP_K}件を表示）`,
+        highlightCount: ACT_TOP_K,
         sql: `
           WITH q AS (${ACT_Q_CTE}),
           calc AS (
@@ -683,8 +684,8 @@ const PATTERN_PIPELINES = {
           ORDER BY calc_distance_km(a.s_lat, a.s_lng, m.m_lat, m.m_lng) ASC, m.hub ASC;`
       },
       {
-        title: `Step 3: 移動先1位（拠点）の座標 → 滞在空間 大円距離抽出（半径${ACTIVITY_RADIUS_KM}km以内・全件）`,
-        highlightCount: 999,
+        title: `Step 3: 移動先1位（拠点）の座標 → 滞在空間 大円距離ランキング（近い順・上位${STAY_TOP_K}件）`,
+        highlightCount: STAY_TOP_K,
         sql: `
           WITH q AS (${ACT_Q_CTE}),
           p3_act AS (
@@ -704,9 +705,9 @@ const PATTERN_PIPELINES = {
             m.dest_hub AS 基準移動先, s.hotel, s.cost,
             ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS dist_km
           FROM p3_move m
-          JOIN stay_matrix s
-            ON calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) <= ${ACTIVITY_RADIUS_KM}
-          ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC;`
+          CROSS JOIN stay_matrix s
+          ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
+          LIMIT ${STAY_TOP_K};`
       }
     ],
     finalSql: `
@@ -744,11 +745,11 @@ const PATTERN_PIPELINES = {
           ELSE NULL
         END AS step3_dist_km
       FROM p3_move m
-      LEFT JOIN stay_matrix s
-        ON calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) <= ${ACTIVITY_RADIUS_KM}
+      LEFT JOIN stay_matrix s ON 1 = 1
       ORDER BY CASE WHEN s.hotel IS NULL THEN 1 ELSE 0 END ASC,
                calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC,
-               s.hotel ASC;`
+               s.hotel ASC
+      LIMIT ${STAY_TOP_K};`
   },
 
   // パターン④（日帰り）：移動 → 活動（半径2km以内・全件）
@@ -860,8 +861,20 @@ function runRecommendation() {
           ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
           LIMIT ${STAY_TOP_K};`)
       : [];
-    renderFinalResult(patternKey, pipeline, finalRows, stayTopRows);
-    renderMap(patternKey, pipeline, finalRows, stayTopRows);
+
+    const actTopRows = (patternKey === "p3")
+      ? queryRows(`
+          WITH q AS (${ACT_Q_CTE})
+          SELECT
+            a.shop, a.verb, a.s_lat AS act_lat, a.s_lng AS act_lng,
+            ROUND(${ACT_SIM_EXPR}, 3) AS sim_score
+          FROM activity_matrix a CROSS JOIN q
+          ORDER BY ${ACT_SIM_EXPR} DESC, a.shop ASC
+          LIMIT ${ACT_TOP_K};`)
+      : [];
+
+    renderFinalResult(patternKey, pipeline, finalRows, stayTopRows, actTopRows);
+    renderMap(patternKey, pipeline, finalRows, stayTopRows, actTopRows);
     renderTraceTables(traceSteps);
   } catch (err) {
     showValidationError(`SQL実行エラー: ${err.message}`);
@@ -875,7 +888,7 @@ function showValidationError(msg) {
   el.classList.remove("hidden");
 }
 
-function renderFinalResult(patternKey, pipeline, rows, stayTopRows = []) {
+function renderFinalResult(patternKey, pipeline, rows, stayTopRows = [], actTopRows = []) {
   const area = document.getElementById("result-area");
   const row = rows[0] || null;
   if (!row) {
@@ -915,13 +928,13 @@ function renderFinalResult(patternKey, pipeline, rows, stayTopRows = []) {
         ? p3Stays.length === 0
           ? `
     <div class="space-card">
-      <div class="space-tag">滞在空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：0件）</div>
+      <div class="space-tag">滞在空間（大円距離遷移：0件）</div>
       <div class="space-main">該当宿泊施設なし</div>
-      <p class="space-meta">移動先拠点から ${ACTIVITY_RADIUS_KM} km 以内に登録宿泊施設がありません。</p>
+      <p class="space-meta">登録宿泊施設がありません。</p>
     </div>`
           : `
     <div class="space-card">
-      <div class="space-tag">滞在空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：${p3Stays.length}件）</div>
+      <div class="space-tag">滞在空間（大円距離遷移・近い順・上位${p3Stays.length}件）</div>
       <ul style="list-style: none; margin: 8px 0 0 0; padding: 0 6px 0 0; max-height: 260px; overflow-y: auto;">
         ${p3Stays.map((st, idx) => `
           <li style="margin-bottom: 8px; line-height: 1.45;">
@@ -948,11 +961,17 @@ function renderFinalResult(patternKey, pipeline, rows, stayTopRows = []) {
   const actSpots = rows.filter((r) => r.shop != null);
 
   if (pipeline.originSpace === "activity") {
+    const p3ActList = actTopRows.length > 0 ? actTopRows : [row];
     actCard = `
       <div class="space-card is-origin-space">
-        <div class="space-tag">活動空間（起点・正規化内積）</div>
-        <div class="space-main">${escapeHtml(row.verb)}</div>
-        <p class="space-meta">店舗・場所：${escapeHtml(row.shop)}</p>
+        <div class="space-tag">活動空間（起点・正規化内積・上位${p3ActList.length}件）</div>
+        <ul style="list-style: none; margin: 8px 0 0 0; padding: 0 6px 0 0; max-height: 260px; overflow-y: auto;">
+          ${p3ActList.map((item, idx) => `
+            <li style="margin-bottom: 8px; line-height: 1.45;">
+              <strong>${idx + 1}. ${escapeHtml(item.shop)}</strong>（${escapeHtml(item.verb)}）
+              <div class="space-meta" style="margin-top: 2px;">類似度：${item.sim_score}${idx === 0 ? "（移動先の基準地点）" : ""}</div>
+            </li>`).join("")}
+        </ul>
       </div>`;
   } else if (actSpots.length === 0) {
     actCard = `
@@ -990,7 +1009,7 @@ function renderFinalResult(patternKey, pipeline, rows, stayTopRows = []) {
     patternKey === "p1" || patternKey === "p4"
       ? `<span class="badge">半径${ACTIVITY_RADIUS_KM}km以内：${actSpots.length}件</span>`
       : patternKey === "p3"
-        ? `<span class="badge">半径${ACTIVITY_RADIUS_KM}km以内の宿：${p3Stays.length}件</span>`
+        ? `<span class="badge">宿泊候補：上位${p3Stays.length}件</span>`
         : `<span class="badge">最終遷移距離：${row.step3_dist_km != null ? `${row.step3_dist_km} km` : "-"}</span>`;
 
   area.innerHTML = `
@@ -1037,7 +1056,7 @@ function createPinIcon(colorHex, labelText) {
   });
 }
 
-function renderMap(patternKey, pipeline, rows, stayTopRows = []) {
+function renderMap(patternKey, pipeline, rows, stayTopRows = [], actTopRows = []) {
   const wrapper = document.getElementById("map-wrapper");
   const row = rows[0] || null;
 
@@ -1142,7 +1161,7 @@ function renderMap(patternKey, pipeline, rows, stayTopRows = []) {
     `);
     cityMarker.addTo(mapLayerGroup);
 
-    if (patternKey === "p3" || patternKey === "p4") {
+    if (patternKey === "p4") {
       L.circle(cityLatLng, {
         radius: MAX_ACTIVITY_RADIUS_KM * 1000,
         color: "#16a34a",
@@ -1156,18 +1175,18 @@ function renderMap(patternKey, pipeline, rows, stayTopRows = []) {
 
   const actSpots =
     patternKey === "p3"
-      ? (row.shop != null && row.act_lat != null && row.act_lng != null ? [row] : [])
+      ? (actTopRows.length > 0 ? actTopRows.filter((r) => r.act_lat != null && r.act_lng != null) : (row.shop != null && row.act_lat != null && row.act_lng != null ? [row] : []))
       : rows.filter((r) => r.shop != null && r.act_lat != null && r.act_lng != null);
 
   actSpots.forEach((spot, idx) => {
     const actLatLng = [Number(spot.act_lat), Number(spot.act_lng)];
     boundsPoints.push(actLatLng);
 
-    const pinLabel = pipeline.originSpace === "activity" ? "活" : String(idx + 1);
+    const pinLabel = pipeline.originSpace === "activity" ? `活${idx + 1}` : String(idx + 1);
     const distLine =
       spot.act_dist_km != null
         ? `<br/>基準地点からの距離：<strong>${spot.act_dist_km} km</strong>（${idx + 1}位）`
-        : "";
+        : (spot.sim_score != null ? `<br/>類似度：<strong>${spot.sim_score}</strong>（${idx + 1}位）` : "");
 
     const actMarker = L.marker(actLatLng, {
       icon: createPinIcon("#dc2626", pinLabel),
