@@ -495,7 +495,8 @@ main.container {
 .plan-flow {
   display: grid;
   grid-template-columns: 1fr;
-  gap: 22px;
+  align-items: stretch; /* 3枚のカードの上辺・下辺を揃える */
+  gap: 16px;
 }
 
 .space-card {
@@ -584,6 +585,48 @@ main.container {
 .space-card ul li:last-child {
   border-bottom: none;
   padding-bottom: 0;
+}
+
+/* ============================================================
+   スクロール枠付きカード（同率1位リスト・活動スポット一覧）
+   ・カード自体は行の高さに追従し、中のリストだけが枠内で縦スクロール
+   ・リスト(ul)は絶対配置のためカードの高さを押し広げない
+     → ①③：「滞在空間（上位5件）」カードの高さに自動追従
+     → ②④：起点カードの固定高さ（.is-fixed-height）に他カードが揃う
+   ============================================================ */
+.space-card.is-act-fill {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.space-card.is-act-fill > .space-tag {
+  align-self: flex-start;
+  flex-shrink: 0;
+}
+
+.space-card.is-act-fill > .act-scroll-frame {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  margin-top: 8px;
+}
+
+.space-card.is-act-fill > .act-scroll-frame > ul {
+  position: absolute;
+  inset: 0;
+  list-style: none;
+  margin: 0;
+  padding: 0 6px 0 0;
+  overflow-y: auto;
+}
+
+/* ②④の同率表示：起点カードのみ高さ固定（基準となる5件固定カードがないため） */
+.space-card.is-fixed-height {
+  height: 430px;
+  box-sizing: border-box;
 }
 
 /* 地図コンテナ（index.htmlのインライン枠を軽く整える） */
@@ -717,6 +760,13 @@ details[open] .details-summary {
 @media (min-width: 780px) {
   .plan-flow {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* 1列表示（スマホ等）：行の高さを決める横並びカードがないため、スクロール枠に最低高さを付与 */
+@media (max-width: 779.98px) {
+  .space-card.is-act-fill > .act-scroll-frame {
+    min-height: 260px;
   }
 }
 
