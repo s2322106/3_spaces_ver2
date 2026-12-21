@@ -4,6 +4,7 @@
 // 【共通】
 //   ・起点空間：印象語 → クエリベクトル q（辞書和の符号 SIGN）と各候補 x の
 //     正規化内積 sim = q・x / (|q||x|) で順位付けし、最大類似度の「同率1位」を全件提示
+//   ・最大類似度が0以下（印象語と同じ向きの候補がない／q がゼロベクトル）の場合は推薦結果を出力しない
 //   ・同率1位の初期表示順：①④＝出発地から近い順／②＝料金が安い順／③＝出発地からの移動距離が短い順
 //     （各候補はクリックで切替。後続空間・地図・トレースが連動）
 //   ・空間間の遷移：大円距離（球面余弦定理、R=6371km）
@@ -29,6 +30,8 @@ const SQL_WASM_CDN  = "https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/";
 
 // システム定数：活動空間の探索半径（km）。半径内は件数制限なしで全件表示
 const ACTIVITY_RADIUS_KM = 2.0;
+// 起点空間の出力条件：最大類似度がこの値を超える場合のみ推薦結果を出力（0以下は出力しない）
+const SIM_MIN_EXCLUSIVE = 1e-9;
 const STAY_TOP_K = 5; // パターン①・③：移動先から近い順に抽出する宿泊施設の上位件数
 // パターン③（活動起点）の表示モード切替
 //   true  = 案C：同率1位の活動スポット各行に「最寄り拠点・距離」を併記＋クリック切替
@@ -376,6 +379,7 @@ const PATTERN_PIPELINES = {
         SELECT s.*
         FROM scored s CROSS JOIN max_info mi
         WHERE ABS(s.raw_sim - mi.max_sim) < 1e-9
+          AND mi.max_sim > ${SIM_MIN_EXCLUSIVE}
       ),
       stays_ranked AS (
         SELECT
@@ -562,6 +566,7 @@ const PATTERN_PIPELINES = {
         SELECT s.*
         FROM scored s CROSS JOIN max_info mi
         WHERE ABS(s.raw_sim - mi.max_sim) < 1e-9
+          AND mi.max_sim > ${SIM_MIN_EXCLUSIVE}
       ),
       act_counts AS (
         SELECT s.hotel, s.cost, COUNT(a.shop) AS act_count
@@ -744,6 +749,7 @@ const PATTERN_PIPELINES = {
         SELECT s.*
         FROM scored s CROSS JOIN max_info mi
         WHERE ABS(s.raw_sim - mi.max_sim) < 1e-9
+          AND mi.max_sim > ${SIM_MIN_EXCLUSIVE}
       ),
       act_hub_ranked AS (
         SELECT
@@ -855,6 +861,7 @@ const PATTERN_PIPELINES = {
         SELECT s.*
         FROM scored s CROSS JOIN max_info mi
         WHERE ABS(s.raw_sim - mi.max_sim) < 1e-9
+          AND mi.max_sim > ${SIM_MIN_EXCLUSIVE}
       )
       SELECT
         m.origin_hub, m.dest_hub, m.dest_lat, m.dest_lng,
@@ -957,11 +964,11 @@ function renderP1Selection(selectedIdx, preserveScroll = false) {
   const prevScrollTop = prevListEl ? prevListEl.scrollTop : 0;
 
   if (items.length === 0) {
-    area.innerHTML = `<p class="validation-msg">条件に一致する移動先候補が見つかりませんでした。</p>`;
+    area.innerHTML = `<p class="validation-msg">最大類似度が0以下のため、推薦結果を出力しません（選択した印象語と同じ傾向の移動先がありません）。印象語を変えて再実行してください。</p>`;
     document.getElementById("map-wrapper").classList.add("hidden");
     renderTraceTables([
       ...pipeline.steps,
-      { title: "Step 1c: 移動空間 正規化内積ランキング（該当なし）", highlightCount: 0, sql: pipeline.step1cSql }
+      { title: "Step 1c: 移動空間 正規化内積ランキング（最大類似度が0以下のため推薦なし）", highlightCount: 0, sql: pipeline.step1cSql }
     ]);
     return;
   }
@@ -1032,7 +1039,7 @@ function renderP1Selection(selectedIdx, preserveScroll = false) {
     }).join("");
 
     moveCard = `
-      <div class="space-card is-origin-space is-act-fill is-fixed-height">
+      <div class="space-card is-origin-space is-act-fill">
         <div class="space-tag">移動空間（起点・正規化内積・同率1位：${items.length}件）</div>
         <p class="p3-guide">各都市をクリックすると滞在候補・活動スポット・地図・Step 2〜3が切り替わります（初期表示は出発地から近い順）。</p>
         <div class="act-scroll-frame">
@@ -1159,11 +1166,15 @@ function renderP2Selection(selectedIdx, preserveScroll = false) {
   const prevScrollTop = prevListEl ? prevListEl.scrollTop : 0;
 
   if (items.length === 0) {
-    area.innerHTML = `<p class="validation-msg">条件に一致する候補が見つかりませんでした（滞在空間の料金フィルタ条件を緩めて再実行してください）。</p>`;
+    const passCount = queryRows("SELECT COUNT(*) AS c FROM stay_matrix s CROSS JOIN input_stay_filter f WHERE s.cost <= f.max_cost;")[0].c;
+    const p2Msg = passCount === 0
+      ? "料金フィルタを通過する宿泊施設がありません。最大宿泊料金を上げて再実行してください。"
+      : "最大類似度が0以下のため、推薦結果を出力しません（選択した印象語と同じ傾向の宿泊施設がありません）。印象語を変えて再実行してください。";
+    area.innerHTML = `<p class="validation-msg">${p2Msg}</p>`;
     document.getElementById("map-wrapper").classList.add("hidden");
     renderTraceTables([
       ...pipeline.steps,
-      { title: "Step 1c: 滞在空間 正規化内積ランキング（該当なし）", highlightCount: 0, sql: pipeline.step1cSql }
+      { title: "Step 1c: 滞在空間 正規化内積ランキング（推薦なし）", highlightCount: 0, sql: pipeline.step1cSql }
     ]);
     return;
   }
@@ -1371,11 +1382,11 @@ function renderP4Selection(selectedIdx, preserveScroll = false) {
   const prevScrollTop = prevListEl ? prevListEl.scrollTop : 0;
 
   if (items.length === 0) {
-    area.innerHTML = `<p class="validation-msg">条件に一致する移動先候補が見つかりませんでした。</p>`;
+    area.innerHTML = `<p class="validation-msg">最大類似度が0以下のため、推薦結果を出力しません（選択した印象語と同じ傾向の移動先がありません）。印象語を変えて再実行してください。</p>`;
     document.getElementById("map-wrapper").classList.add("hidden");
     renderTraceTables([
       ...p1Pipeline.steps,
-      { title: "Step 1c: 移動空間 正規化内積ランキング（該当なし）", highlightCount: 0, sql: p1Pipeline.step1cSql }
+      { title: "Step 1c: 移動空間 正規化内積ランキング（最大類似度が0以下のため推薦なし）", highlightCount: 0, sql: p1Pipeline.step1cSql }
     ]);
     return;
   }
@@ -1562,11 +1573,11 @@ function renderP3Selection(selectedIdx, preserveScroll = false) {
   const prevScrollTop = prevListEl ? prevListEl.scrollTop : 0;
 
   if (items.length === 0) {
-    area.innerHTML = `<p class="validation-msg">条件に一致する活動スポットが見つかりませんでした。</p>`;
+    area.innerHTML = `<p class="validation-msg">最大類似度が0以下のため、推薦結果を出力しません（選択した印象語と同じ傾向の活動スポットがありません）。印象語を変えて再実行してください。</p>`;
     document.getElementById("map-wrapper").classList.add("hidden");
     renderTraceTables([
       ...pipeline.steps,
-      { title: "Step 1b: 活動空間 正規化内積ランキング（該当なし）", highlightCount: 0, sql: pipeline.step1bSql }
+      { title: "Step 1b: 活動空間 正規化内積ランキング（最大類似度が0以下のため推薦なし）", highlightCount: 0, sql: pipeline.step1bSql }
     ]);
     return;
   }
@@ -1648,7 +1659,7 @@ function renderP3Selection(selectedIdx, preserveScroll = false) {
 
   const actCard = isTied
     ? `
-    <div class="space-card is-origin-space is-act-fill is-fixed-height">
+    <div class="space-card is-origin-space is-act-fill">
       <div class="space-tag">${actTag}</div>
       ${actGuide}
       <div class="act-scroll-frame">
@@ -2031,48 +2042,12 @@ function escapeHtml(str) {
 }
 
 
-// カード内スクロール・同率1位リスト用の最小スタイル補正
+// 同率1位リスト（クリック切替ボタン）用のスタイル。カードの高さ・スクロール枠は style.css で定義
 (function injectUiTweaks() {
   if (document.getElementById("ui-tweaks-style")) return;
   const style = document.createElement("style");
   style.id = "ui-tweaks-style";
   style.textContent = `
-    .plan-flow--no-arrows { gap: 16px; }
-    .plan-flow--no-arrows .space-card.is-act-fill {
-      display: flex;
-      flex-direction: column;
-      align-items: stretch;
-    }
-    .plan-flow--no-arrows .space-card.is-fixed-height {
-      height: 380px;
-      box-sizing: border-box;
-    }
-    .plan-flow--no-arrows .space-card.is-fixed-height > .act-scroll-frame {
-      min-height: 180px;
-    }
-    .plan-flow--no-arrows .space-card.is-act-fill > .space-tag {
-      align-self: flex-start;
-      flex-shrink: 0;
-    }
-    .plan-flow--no-arrows .space-card.is-act-fill > .act-scroll-frame {
-      position: relative;
-      flex: 1 1 auto;
-      width: 100%;
-      min-height: 260px;
-      margin-top: 8px;
-    }
-    .plan-flow--no-arrows .space-card.is-act-fill > .act-scroll-frame > ul {
-      position: absolute;
-      top: 0;
-      right: 0;
-      bottom: 0;
-      left: 0;
-      max-height: none;
-      list-style: none;
-      margin: 0;
-      padding: 0 6px 0 0;
-      overflow-y: auto;
-    }
     .p3-guide {
       flex-shrink: 0;
       margin: 6px 0 0 0;
