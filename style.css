@@ -9,7 +9,6 @@
   --primary-mid: #1c659e;
   --primary-hover: #0a355c;
   --accent-bg: #eef4fa;
-  --accent-strong: #dfeafa;
   --ok-bg: #e6f4ea;
   --ok-text: #137333;
   --ng-bg: #fce8e6;
@@ -318,13 +317,6 @@ main.container {
   margin-bottom: 20px;
 }
 
-.filter-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 16px;
-  margin-bottom: 14px;
-}
-
 .chip-grid {
   display: flex;
   flex-wrap: wrap;
@@ -471,7 +463,7 @@ main.container {
 }
 
 /* ============================================================
-   推薦結果（行程チケット風カード＋自動矢印コネクタ）
+   推薦結果（行程チケット風カード）
    ============================================================ */
 .plan-header {
   display: flex;
@@ -520,28 +512,6 @@ main.container {
 .space-card:hover {
   transform: translateY(-2px);
   box-shadow: 0 8px 20px rgba(15, 76, 129, 0.08);
-}
-
-/* 行程順の矢印コネクタ（スマホでは下向き ↓） */
-.space-card:not(:last-child)::after {
-  content: "↓";
-  position: absolute;
-  left: 50%;
-  bottom: -11px;
-  transform: translate(-50%, 50%);
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  background: #fff;
-  border: 1px solid #bfd3e8;
-  color: var(--primary);
-  font-size: 12px;
-  font-weight: 700;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: 0 2px 6px rgba(15, 76, 129, 0.12);
-  z-index: 2;
 }
 
 .space-card.is-origin-space {
@@ -742,20 +712,11 @@ details[open] .details-summary {
 }
 
 /* ============================================================
-   レスポンシブ（PC幅では3カード横並び＋右向き → コネクタ）
+   レスポンシブ（PC幅では3カード横並び）
    ============================================================ */
 @media (min-width: 780px) {
   .plan-flow {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .space-card:not(:last-child)::after {
-    content: "→";
-    left: auto;
-    right: -11px;
-    top: 50%;
-    bottom: auto;
-    transform: translate(50%, -50%);
   }
 }
 
