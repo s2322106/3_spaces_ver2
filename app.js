@@ -12,6 +12,10 @@ const STAY_TOP_K = 5; // パターン①・③：移動先から近い順に抽�
 //   true  = 案C：同率1位の活動スポット各行に「最寄り拠点・距離」を併記＋クリック切替
 //   false = 案A：活動スポット名・体験・類似度のみ＋クリック切替
 const P3_SHOW_HUB_IN_ACT_LIST = true;
+// パターン①・②・④（移動起点・滞在起点）の要約行表示切替
+//   true  = 案C：同率1位の各候補ボタンに後続遷移の要約（件数・最寄り拠点・移動距離）を併記＋クリック切替
+//   false = 案A：基本情報のみ＋クリック切替
+const SHOW_SUMMARY_IN_ORIGIN_LIST = true;
 
 const DEFAULT_STATE = {
   originHub: "東京駅",
@@ -46,7 +50,10 @@ const ACT_FP_COLS = [
 let db = null;
 let leafletMap = null;
 let mapLayerGroup = null;
+let p1State = { items: [], selectedIndex: 0 };
+let p2State = { items: [], selectedIndex: 0 };
 let p3State = { items: [], selectedIndex: 0 };
+let p4State = { items: [], selectedIndex: 0 };
 
 // ============================================================
 // 共通SQL部品（移動6軸・滞在9軸・活動17軸）
@@ -296,7 +303,7 @@ function syncInputsToDB() {
 // 各パターンのSQL定義
 // ============================================================
 const PATTERN_PIPELINES = {
-  // パターン①：移動 → 滞在（近い順・上位5件） → 活動（各ホテルから2km以内・重複除去）
+  // パターン①：移動（最大類似度の同率1位を全件） → 滞在（近い順・上位5件） → 活動（各ホテルから2km以内・重複除去）
   p1: {
     label: "① 移動 → 滞在 → 活動",
     originSpace: "move",
@@ -325,115 +332,117 @@ const PATTERN_PIPELINES = {
           FROM input_common_origin io
           JOIN move_matrix o    ON io.origin_hub = o.hub
           JOIN move_matrix dest ON dest.hub <> o.hub;`
-      },
-      {
-        title: "Step 1c: 移動空間 正規化内積ランキング（1位＝移動先）",
-        highlightCount: 1,
-        sql: `
-          WITH q AS (${MOVE_Q_CTE}),
-          x AS (${MOVE_X_CTE}),
-          calc AS (
-            SELECT
-              x.origin_hub, x.dest_hub,
-              ${MOVE_DOT_EXPR}    AS dot_product,
-              ${MOVE_NORM_X_EXPR} AS norm_x,
-              ${MOVE_NORM_Q_EXPR} AS norm_q
-            FROM x CROSS JOIN q
-          )
-          SELECT
-            origin_hub, dest_hub,
-            dot_product AS 内積_分子,
-            ROUND(norm_x, 3) AS norm_x,
-            ROUND(norm_q, 3) AS norm_q,
-            ROUND(norm_x * norm_q, 3) AS 分母,
-            ROUND(COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0), 3) AS sim_move
-          FROM calc
-          ORDER BY COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0) DESC, dest_hub ASC;`
-      },
-      {
-        title: `Step 2: 移動先1位の座標 → 滞在空間 大円距離ランキング（近い順・上位${STAY_TOP_K}件）`,
-        highlightCount: STAY_TOP_K,
-        sql: `
-          WITH q AS (${MOVE_Q_CTE}),
-          x AS (${MOVE_X_CTE}),
-          p1_move AS (
-            SELECT x.dest_hub, x.m_lat, x.m_lng,
-                   ${MOVE_SIM_EXPR} AS raw_sim
-            FROM x CROSS JOIN q
-            ORDER BY raw_sim DESC, x.dest_hub ASC
-            LIMIT 1
-          )
-          SELECT
-            m.dest_hub AS 基準移動先, s.hotel, s.cost,
-            ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS dist_km
-          FROM p1_move m
-          JOIN stay_matrix s
-            ON 1 = 1
-          ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
-          LIMIT ${STAY_TOP_K};`
-      },
-      {
-        title: `Step 3: 滞在先上位${STAY_TOP_K}件それぞれの座標 → 活動空間 大円距離抽出（半径${ACTIVITY_RADIUS_KM}km以内・重複除去）`,
-        highlightCount: 999,
-        sql: `
-          WITH q AS (${MOVE_Q_CTE}),
-          x AS (${MOVE_X_CTE}),
-          p1_move AS (
-            SELECT x.dest_hub, x.m_lat, x.m_lng,
-                   ${MOVE_SIM_EXPR} AS raw_sim
-            FROM x CROSS JOIN q
-            ORDER BY raw_sim DESC, x.dest_hub ASC
-            LIMIT 1
-          ),
-          p1_stays AS (
-            SELECT s.hotel, s.h_lat, s.h_lng,
-                   calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) AS stay_dist_km
-            FROM p1_move m
-            CROSS JOIN stay_matrix s
-            ORDER BY stay_dist_km ASC, s.hotel ASC
-            LIMIT ${STAY_TOP_K}
-          ),
-          raw_acts AS (
-            SELECT
-              a.shop, a.verb, s.hotel AS nearest_hotel,
-              ROUND(calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng), 2) AS dist_km,
-              ROW_NUMBER() OVER (
-                PARTITION BY a.shop
-                ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC, s.hotel ASC
-              ) AS rn
-            FROM p1_stays s
-            JOIN activity_matrix a
-              ON calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
-          )
-          SELECT shop, verb, nearest_hotel AS 最寄り滞在先, dist_km AS 最短距離_km
-          FROM raw_acts
-          WHERE rn = 1
-          ORDER BY dist_km ASC, shop ASC;`
       }
     ],
-    finalSql: `
+    topMovesSql: `
       WITH q AS (${MOVE_Q_CTE}),
       x AS (${MOVE_X_CTE}),
-      p1_move AS (
+      scored AS (
         SELECT
-          x.origin_hub, x.o_lat, x.o_lng, x.dest_hub, x.m_lat, x.m_lng,
+          x.origin_hub, x.o_lat, x.o_lng,
+          x.dest_hub, x.m_lat AS dest_lat, x.m_lng AS dest_lng,
           ${MOVE_SIM_EXPR} AS raw_sim,
-          ROUND(${MOVE_SIM_EXPR}, 3) AS sim_score
+          ROUND(${MOVE_SIM_EXPR}, 3) AS sim_score,
+          calc_distance_km(x.o_lat, x.o_lng, x.m_lat, x.m_lng) AS raw_move_dist_km,
+          ROUND(calc_distance_km(x.o_lat, x.o_lng, x.m_lat, x.m_lng), 1) AS move_dist_km
         FROM x CROSS JOIN q
-        ORDER BY raw_sim DESC, x.dest_hub ASC
-        LIMIT 1
       ),
-      p1_stays AS (
-        SELECT m.*, s.hotel, s.cost, s.h_lat, s.h_lng,
-               ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS step2_dist_km
-        FROM p1_move m
+      max_info AS (
+        SELECT MAX(raw_sim) AS max_sim FROM scored
+      ),
+      p1_top_moves AS (
+        SELECT s.*
+        FROM scored s CROSS JOIN max_info mi
+        WHERE ABS(s.raw_sim - mi.max_sim) < 1e-9
+      ),
+      stays_ranked AS (
+        SELECT
+          m.dest_hub, s.hotel, s.h_lat, s.h_lng,
+          ROW_NUMBER() OVER (
+            PARTITION BY m.dest_hub
+            ORDER BY calc_distance_km(m.dest_lat, m.dest_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
+          ) AS stay_rn
+        FROM p1_top_moves m
         CROSS JOIN stay_matrix s
+      ),
+      top_stays AS (
+        SELECT dest_hub, hotel, h_lat, h_lng
+        FROM stays_ranked
+        WHERE stay_rn <= ${STAY_TOP_K}
+      ),
+      dedup_acts AS (
+        SELECT
+          ts.dest_hub, a.shop,
+          ROW_NUMBER() OVER (
+            PARTITION BY ts.dest_hub, a.shop
+            ORDER BY calc_distance_km(ts.h_lat, ts.h_lng, a.s_lat, a.s_lng) ASC, ts.hotel ASC
+          ) AS act_rn
+        FROM top_stays ts
+        JOIN activity_matrix a
+          ON calc_distance_km(ts.h_lat, ts.h_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
+      ),
+      act_counts AS (
+        SELECT dest_hub, COUNT(*) AS act_count
+        FROM dedup_acts
+        WHERE act_rn = 1
+        GROUP BY dest_hub
+      )
+      SELECT
+        m.origin_hub, m.dest_hub, m.dest_lat, m.dest_lng,
+        m.raw_sim, m.sim_score, m.move_dist_km,
+        COALESCE(ac.act_count, 0) AS act_count
+      FROM p1_top_moves m
+      LEFT JOIN act_counts ac ON ac.dest_hub = m.dest_hub
+      ORDER BY m.raw_move_dist_km ASC, m.dest_hub ASC;`,
+    step1cSql: `
+      WITH q AS (${MOVE_Q_CTE}),
+      x AS (${MOVE_X_CTE}),
+      calc AS (
+        SELECT
+          x.origin_hub, x.dest_hub,
+          ${MOVE_DOT_EXPR}    AS dot_product,
+          ${MOVE_NORM_X_EXPR} AS norm_x,
+          ${MOVE_NORM_Q_EXPR} AS norm_q,
+          ${MOVE_SIM_EXPR}    AS raw_sim,
+          calc_distance_km(x.o_lat, x.o_lng, x.m_lat, x.m_lng) AS raw_move_dist_km
+        FROM x CROSS JOIN q
+      ),
+      max_info AS (
+        SELECT MAX(raw_sim) AS max_sim FROM calc
+      )
+      SELECT
+        c.origin_hub, c.dest_hub,
+        c.dot_product AS 内積_分子,
+        ROUND(c.norm_x, 3) AS norm_x,
+        ROUND(c.norm_q, 3) AS norm_q,
+        ROUND(c.norm_x * c.norm_q, 3) AS 分母,
+        ROUND(c.raw_sim, 3) AS sim_move
+      FROM calc c CROSS JOIN max_info mi
+      ORDER BY CASE WHEN ABS(c.raw_sim - mi.max_sim) < 1e-9 THEN 0 ELSE 1 END ASC,
+               CASE WHEN ABS(c.raw_sim - mi.max_sim) < 1e-9 THEN 0.0 ELSE -c.raw_sim END ASC,
+               c.raw_move_dist_km ASC,
+               c.dest_hub ASC;`,
+    staysByHubSql: `
+      SELECT
+        s.hotel, s.cost, s.h_lat AS stay_lat, s.h_lng AS stay_lng,
+        ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS stay_dist_km
+      FROM move_matrix m
+      CROSS JOIN stay_matrix s
+      WHERE m.hub = ?
+      ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
+      LIMIT ${STAY_TOP_K};`,
+    actsByHubViaStaysSql: `
+      WITH p1_stays AS (
+        SELECT s.hotel, s.h_lat, s.h_lng
+        FROM move_matrix m
+        CROSS JOIN stay_matrix s
+        WHERE m.hub = ?
         ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
         LIMIT ${STAY_TOP_K}
       ),
       raw_acts AS (
         SELECT
-          a.verb, a.shop, a.s_lat, a.s_lng,
+          a.shop, a.verb, a.s_lat AS act_lat, a.s_lng AS act_lng,
           s.hotel AS nearest_hotel,
           calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) AS raw_dist_km,
           ROUND(calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng), 2) AS act_dist_km,
@@ -444,34 +453,49 @@ const PATTERN_PIPELINES = {
         FROM p1_stays s
         JOIN activity_matrix a
           ON calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
-      ),
-      p1_acts AS (
-        SELECT verb, shop, s_lat, s_lng, nearest_hotel, raw_dist_km, act_dist_km
-        FROM raw_acts
-        WHERE rn = 1
-      ),
-      p1_top_stay AS (
-        SELECT * FROM p1_stays ORDER BY step2_dist_km ASC, hotel ASC LIMIT 1
       )
+      SELECT shop, verb, act_lat, act_lng, nearest_hotel, act_dist_km
+      FROM raw_acts
+      WHERE rn = 1
+      ORDER BY raw_dist_km ASC, shop ASC;`,
+    step2ForHubSql: `
       SELECT
-        s.sim_score, s.origin_hub, s.dest_hub,
-        s.m_lat AS dest_lat, s.m_lng AS dest_lng,
-        ROUND(calc_distance_km(s.o_lat, s.o_lng, s.m_lat, s.m_lng), 1) AS move_dist_km,
-        s.hotel, s.cost,
-        s.h_lat AS stay_lat, s.h_lng AS stay_lng, s.step2_dist_km,
-        a.verb, a.shop,
-        a.s_lat AS act_lat, a.s_lng AS act_lng,
-        a.act_dist_km,
-        a.nearest_hotel,
-        NULL AS step3_dist_km
-      FROM p1_top_stay s
-      LEFT JOIN p1_acts a ON 1 = 1
-      ORDER BY CASE WHEN a.shop IS NULL THEN 1 ELSE 0 END ASC,
-               a.raw_dist_km ASC,
-               a.shop ASC;`
+        m.hub AS 基準移動先, s.hotel, s.cost,
+        ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS dist_km
+      FROM move_matrix m
+      CROSS JOIN stay_matrix s
+      WHERE m.hub = ?
+      ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
+      LIMIT ${STAY_TOP_K};`,
+    step3ForHubSql: `
+      WITH p1_stays AS (
+        SELECT s.hotel, s.h_lat, s.h_lng
+        FROM move_matrix m
+        CROSS JOIN stay_matrix s
+        WHERE m.hub = ?
+        ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
+        LIMIT ${STAY_TOP_K}
+      ),
+      raw_acts AS (
+        SELECT
+          a.shop, a.verb, s.hotel AS nearest_hotel,
+          calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) AS raw_dist_km,
+          ROUND(calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng), 2) AS dist_km,
+          ROW_NUMBER() OVER (
+            PARTITION BY a.shop
+            ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC, s.hotel ASC
+          ) AS rn
+        FROM p1_stays s
+        JOIN activity_matrix a
+          ON calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
+      )
+      SELECT shop, verb, nearest_hotel AS 最寄り滞在先, dist_km AS 最短距離_km
+      FROM raw_acts
+      WHERE rn = 1
+      ORDER BY raw_dist_km ASC, shop ASC;`
   },
 
-  // パターン②：滞在 → 活動（半径2km以内・全件） → 移動
+  // パターン②：滞在（料金フィルタ通過＆最大類似度の同率1位を全件） → 活動（半径2km以内・全件） → 移動
   p2: {
     label: "② 滞在 → 活動 → 移動",
     originSpace: "stay",
@@ -493,140 +517,175 @@ const PATTERN_PIPELINES = {
             CASE WHEN s.cost <= f.max_cost THEN '通過' ELSE '除外' END AS filter_status
           FROM stay_matrix s CROSS JOIN input_stay_filter f
           ORDER BY CASE WHEN s.cost <= f.max_cost THEN 0 ELSE 1 END ASC, s.cost ASC;`
-      },
-      {
-        title: "Step 1c: 滞在空間 正規化内積ランキング（1位＝滞在先）",
-        highlightCount: 1,
-        sql: `
-          WITH q AS (${STAY_Q_CTE}),
-          calc AS (
-            SELECT
-              s.hotel, s.cost,
-              ${STAY_DOT_EXPR}    AS dot_product,
-              ${STAY_NORM_X_EXPR} AS norm_x,
-              ${STAY_NORM_Q_EXPR} AS norm_q
-            FROM stay_matrix s CROSS JOIN input_stay_filter f CROSS JOIN q
-            WHERE s.cost <= f.max_cost
-          )
-          SELECT
-            hotel, cost,
-            dot_product AS 内積_分子,
-            ROUND(norm_x, 3) AS norm_x,
-            ROUND(norm_q, 3) AS norm_q,
-            ROUND(norm_x * norm_q, 3) AS 分母,
-            ROUND(COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0), 3) AS sim_stay
-          FROM calc
-          ORDER BY COALESCE(1.0 * dot_product / NULLIF(norm_x * norm_q, 0), 0) DESC, cost ASC, hotel ASC;`
-      },
-      {
-        title: `Step 2: 滞在先1位の座標 → 活動空間 大円距離抽出（半径${ACTIVITY_RADIUS_KM}km以内・全件）`,
-        highlightCount: 999,
-        sql: `
-          WITH q AS (${STAY_Q_CTE}),
-          p2_stay AS (
-            SELECT s.hotel, s.h_lat, s.h_lng,
-                   ${STAY_SIM_EXPR} AS raw_sim
-            FROM stay_matrix s CROSS JOIN input_stay_filter f CROSS JOIN q
-            WHERE s.cost <= f.max_cost
-            ORDER BY raw_sim DESC, s.cost ASC, s.hotel ASC
-            LIMIT 1
-          )
-          SELECT
-            s.hotel AS 基準滞在先, a.shop, a.verb,
-            ROUND(calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng), 2) AS dist_km
-          FROM p2_stay s CROSS JOIN activity_matrix a
-          WHERE calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
-          ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC, a.shop ASC;`
-      },
-      {
-        title: "Step 3: 活動場所1位の座標 → 移動空間（拠点）大円距離ランキング（1位＝移動先）",
-        highlightCount: 1,
-        sql: `
-          WITH q AS (${STAY_Q_CTE}),
-          p2_stay AS (
-            SELECT s.hotel, s.h_lat, s.h_lng,
-                   ${STAY_SIM_EXPR} AS raw_sim
-            FROM stay_matrix s CROSS JOIN input_stay_filter f CROSS JOIN q
-            WHERE s.cost <= f.max_cost
-            ORDER BY raw_sim DESC, s.cost ASC, s.hotel ASC
-            LIMIT 1
-          ),
-          p2_act AS (
-            SELECT a.shop, a.s_lat, a.s_lng
-            FROM p2_stay s CROSS JOIN activity_matrix a
-            WHERE calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
-            ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC, a.shop ASC
-            LIMIT 1
-          ),
-          p2_ref AS (
-            SELECT
-              COALESCE((SELECT shop FROM p2_act), s.hotel) AS ref_name,
-              COALESCE((SELECT s_lat FROM p2_act), s.h_lat) AS ref_lat,
-              COALESCE((SELECT s_lng FROM p2_act), s.h_lng) AS ref_lng
-            FROM p2_stay s
-          )
-          SELECT
-            r.ref_name AS 基準地点, o.hub AS origin_hub, m.hub AS dest_hub,
-            ROUND(calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng), 2) AS 基準_拠点間距離_km,
-            ROUND(calc_distance_km(o.m_lat, o.m_lng, m.m_lat, m.m_lng), 1) AS 出発地_移動先距離_km
-          FROM p2_ref r
-          CROSS JOIN input_common_origin io
-          JOIN move_matrix o ON io.origin_hub = o.hub
-          CROSS JOIN move_matrix m
-          ORDER BY calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng) ASC, m.hub ASC;`
       }
     ],
-    finalSql: `
+    topStaysSql: `
       WITH origin_info AS (
         SELECT m.hub AS origin_hub, m.m_lat AS o_lat, m.m_lng AS o_lng
         FROM input_common_origin io JOIN move_matrix m ON io.origin_hub = m.hub
       ),
       q AS (${STAY_Q_CTE}),
-      p2_stay AS (
-        SELECT s.hotel, s.cost, s.h_lat, s.h_lng,
-               ${STAY_SIM_EXPR} AS raw_sim,
-               ROUND(${STAY_SIM_EXPR}, 3) AS sim_score
+      scored AS (
+        SELECT
+          s.hotel, s.cost, s.h_lat AS stay_lat, s.h_lng AS stay_lng,
+          ${STAY_SIM_EXPR} AS raw_sim,
+          ROUND(${STAY_SIM_EXPR}, 3) AS sim_score
         FROM stay_matrix s CROSS JOIN input_stay_filter f CROSS JOIN q
         WHERE s.cost <= f.max_cost
-        ORDER BY raw_sim DESC, s.cost ASC, s.hotel ASC
-        LIMIT 1
       ),
-      p2_acts AS (
-        SELECT a.verb, a.shop, a.s_lat, a.s_lng,
-               calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) AS raw_dist_km,
-               ROUND(calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng), 2) AS act_dist_km
-        FROM p2_stay s CROSS JOIN activity_matrix a
-        WHERE calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
-        ORDER BY raw_dist_km ASC, a.shop ASC
+      max_info AS (
+        SELECT MAX(raw_sim) AS max_sim FROM scored
       ),
-      p2_ref AS (
+      p2_top_stays AS (
+        SELECT s.*
+        FROM scored s CROSS JOIN max_info mi
+        WHERE ABS(s.raw_sim - mi.max_sim) < 1e-9
+      ),
+      act_counts AS (
+        SELECT s.hotel, s.cost, COUNT(a.shop) AS act_count
+        FROM p2_top_stays s
+        LEFT JOIN activity_matrix a
+          ON calc_distance_km(s.stay_lat, s.stay_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
+        GROUP BY s.hotel, s.cost
+      ),
+      nearest_act_ranked AS (
         SELECT
-          COALESCE((SELECT s_lat FROM p2_acts ORDER BY raw_dist_km ASC, shop ASC LIMIT 1), s.h_lat) AS ref_lat,
-          COALESCE((SELECT s_lng FROM p2_acts ORDER BY raw_dist_km ASC, shop ASC LIMIT 1), s.h_lng) AS ref_lng
-        FROM p2_stay s
+          s.hotel, s.cost, a.shop, a.s_lat, a.s_lng,
+          ROW_NUMBER() OVER (
+            PARTITION BY s.hotel, s.cost
+            ORDER BY calc_distance_km(s.stay_lat, s.stay_lng, a.s_lat, a.s_lng) ASC, a.shop ASC
+          ) AS rn
+        FROM p2_top_stays s
+        JOIN activity_matrix a
+          ON calc_distance_km(s.stay_lat, s.stay_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
       ),
-      p2_move AS (
-        SELECT m.hub AS dest_hub, m.m_lat, m.m_lng,
-               ROUND(calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng), 2) AS step3_dist_km
-        FROM p2_ref r CROSS JOIN move_matrix m
-        ORDER BY calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng) ASC, m.hub ASC
+      nearest_act AS (
+        SELECT hotel, cost, shop, s_lat, s_lng
+        FROM nearest_act_ranked
+        WHERE rn = 1
+      ),
+      ref_points AS (
+        SELECT
+          s.hotel, s.cost, s.stay_lat, s.stay_lng, s.raw_sim, s.sim_score,
+          COALESCE(ac.act_count, 0) AS act_count,
+          CASE WHEN na.shop IS NULL THEN 1 ELSE 0 END AS ref_is_stay,
+          COALESCE(na.shop, s.hotel) AS ref_name,
+          COALESCE(na.s_lat, s.stay_lat) AS ref_lat,
+          COALESCE(na.s_lng, s.stay_lng) AS ref_lng
+        FROM p2_top_stays s
+        LEFT JOIN act_counts ac ON ac.hotel = s.hotel AND ac.cost = s.cost
+        LEFT JOIN nearest_act na ON na.hotel = s.hotel AND na.cost = s.cost
+      ),
+      hub_ranked AS (
+        SELECT
+          r.hotel, r.cost, r.stay_lat, r.stay_lng, r.raw_sim, r.sim_score,
+          r.act_count, r.ref_is_stay, r.ref_name,
+          oi.origin_hub,
+          m.hub AS dest_hub, m.m_lat AS dest_lat, m.m_lng AS dest_lng,
+          ROUND(calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng), 2) AS step3_dist_km,
+          ROUND(calc_distance_km(oi.o_lat, oi.o_lng, m.m_lat, m.m_lng), 1) AS move_dist_km,
+          ROW_NUMBER() OVER (
+            PARTITION BY r.hotel, r.cost
+            ORDER BY calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng) ASC, m.hub ASC
+          ) AS rn
+        FROM ref_points r
+        CROSS JOIN origin_info oi
+        CROSS JOIN move_matrix m
+      )
+      SELECT
+        hotel, cost, stay_lat, stay_lng, raw_sim, sim_score,
+        act_count, ref_is_stay, ref_name,
+        origin_hub, dest_hub, dest_lat, dest_lng,
+        step3_dist_km, move_dist_km
+      FROM hub_ranked
+      WHERE rn = 1
+      ORDER BY cost ASC, hotel ASC;`,
+    step1cSql: `
+      WITH q AS (${STAY_Q_CTE}),
+      calc AS (
+        SELECT
+          s.hotel, s.cost,
+          ${STAY_DOT_EXPR}    AS dot_product,
+          ${STAY_NORM_X_EXPR} AS norm_x,
+          ${STAY_NORM_Q_EXPR} AS norm_q,
+          ${STAY_SIM_EXPR}    AS raw_sim
+        FROM stay_matrix s CROSS JOIN input_stay_filter f CROSS JOIN q
+        WHERE s.cost <= f.max_cost
+      ),
+      max_info AS (
+        SELECT MAX(raw_sim) AS max_sim FROM calc
+      )
+      SELECT
+        c.hotel, c.cost,
+        c.dot_product AS 内積_分子,
+        ROUND(c.norm_x, 3) AS norm_x,
+        ROUND(c.norm_q, 3) AS norm_q,
+        ROUND(c.norm_x * c.norm_q, 3) AS 分母,
+        ROUND(c.raw_sim, 3) AS sim_stay
+      FROM calc c CROSS JOIN max_info mi
+      ORDER BY CASE WHEN ABS(c.raw_sim - mi.max_sim) < 1e-9 THEN 0 ELSE 1 END ASC,
+               CASE WHEN ABS(c.raw_sim - mi.max_sim) < 1e-9 THEN 0.0 ELSE -c.raw_sim END ASC,
+               c.cost ASC,
+               c.hotel ASC;`,
+    actsByStaySql: `
+      WITH p2_stay AS (
+        SELECT s.hotel, s.h_lat, s.h_lng
+        FROM stay_matrix s
+        WHERE s.hotel = ? AND s.cost = ?
         LIMIT 1
       )
       SELECT
-        s.sim_score, oi.origin_hub, m.dest_hub,
-        m.m_lat AS dest_lat, m.m_lng AS dest_lng,
-        ROUND(calc_distance_km(oi.o_lat, oi.o_lng, m.m_lat, m.m_lng), 1) AS move_dist_km,
-        s.hotel, s.cost,
-        s.h_lat AS stay_lat, s.h_lng AS stay_lng, NULL AS step2_dist_km,
-        a.verb, a.shop,
-        a.s_lat AS act_lat, a.s_lng AS act_lng, a.act_dist_km,
-        m.step3_dist_km
+        a.shop, a.verb, a.s_lat AS act_lat, a.s_lng AS act_lng,
+        ROUND(calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng), 2) AS act_dist_km
       FROM p2_stay s
-      CROSS JOIN origin_info oi
-      CROSS JOIN p2_move m
-      LEFT JOIN p2_acts a ON 1 = 1
-      ORDER BY CASE WHEN a.shop IS NULL THEN 1 ELSE 0 END ASC,
-               a.raw_dist_km ASC, a.shop ASC;`
+      JOIN activity_matrix a
+        ON calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
+      ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC, a.shop ASC;`,
+    step2ForStaySql: `
+      WITH p2_stay AS (
+        SELECT s.hotel, s.h_lat, s.h_lng
+        FROM stay_matrix s
+        WHERE s.hotel = ? AND s.cost = ?
+        LIMIT 1
+      )
+      SELECT
+        s.hotel AS 基準滞在先, a.shop, a.verb,
+        ROUND(calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng), 2) AS dist_km
+      FROM p2_stay s
+      JOIN activity_matrix a
+        ON calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
+      ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC, a.shop ASC;`,
+    step3ForStaySql: `
+      WITH p2_stay AS (
+        SELECT s.hotel, s.h_lat, s.h_lng
+        FROM stay_matrix s
+        WHERE s.hotel = ? AND s.cost = ?
+        LIMIT 1
+      ),
+      p2_act AS (
+        SELECT a.shop, a.s_lat, a.s_lng
+        FROM p2_stay s
+        JOIN activity_matrix a
+          ON calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
+        ORDER BY calc_distance_km(s.h_lat, s.h_lng, a.s_lat, a.s_lng) ASC, a.shop ASC
+        LIMIT 1
+      ),
+      p2_ref AS (
+        SELECT
+          COALESCE((SELECT shop FROM p2_act), s.hotel) AS ref_name,
+          COALESCE((SELECT s_lat FROM p2_act), s.h_lat) AS ref_lat,
+          COALESCE((SELECT s_lng FROM p2_act), s.h_lng) AS ref_lng
+        FROM p2_stay s
+      )
+      SELECT
+        r.ref_name AS 基準地点, o.hub AS origin_hub, m.hub AS dest_hub,
+        ROUND(calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng), 2) AS 基準_拠点間距離_km,
+        ROUND(calc_distance_km(o.m_lat, o.m_lng, m.m_lat, m.m_lng), 1) AS 出発地_移動先距離_km
+      FROM p2_ref r
+      CROSS JOIN input_common_origin io
+      JOIN move_matrix o ON io.origin_hub = o.hub
+      CROSS JOIN move_matrix m
+      ORDER BY calc_distance_km(r.ref_lat, r.ref_lng, m.m_lat, m.m_lng) ASC, m.hub ASC;`
   },
 
   // パターン③：活動（最大類似度の同率1位を全件） → 移動（選択中スポットの最寄り拠点） → 滞在（近い順・上位5件）
@@ -749,63 +808,61 @@ const PATTERN_PIPELINES = {
       LIMIT ${STAY_TOP_K};`
   },
 
-  // パターン④（日帰り）：移動 → 活動（半径2km以内・全件）
+  // パターン④（日帰り）：移動（最大類似度の同率1位を全件） → 活動（半径2km以内・全件）
   p4: {
     label: "④ 日帰り：移動 → 活動",
     originSpace: "move",
     isDaytrip: true,
     steps: [],
-    daytripStep2: {
-      title: `Step 2（日帰り）: 移動先1位の座標 → 活動空間 大円距離抽出（半径${ACTIVITY_RADIUS_KM}km以内・全件）`,
-      highlightCount: 999,
-      sql: `
-        WITH q AS (${MOVE_Q_CTE}),
-        x AS (${MOVE_X_CTE}),
-        p4_move AS (
-          SELECT x.dest_hub, x.m_lat, x.m_lng,
-                 ${MOVE_SIM_EXPR} AS raw_sim
-          FROM x CROSS JOIN q
-          ORDER BY raw_sim DESC, x.dest_hub ASC
-          LIMIT 1
-        )
-        SELECT
-          m.dest_hub AS 基準移動先, a.shop, a.verb,
-          ROUND(calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng), 2) AS dist_km
-        FROM p4_move m CROSS JOIN activity_matrix a
-        WHERE calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
-        ORDER BY calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) ASC, a.shop ASC;`
-    },
-    finalSql: `
+    topMovesSql: `
       WITH q AS (${MOVE_Q_CTE}),
       x AS (${MOVE_X_CTE}),
-      p4_move AS (
+      scored AS (
         SELECT
-          x.origin_hub, x.o_lat, x.o_lng, x.dest_hub, x.m_lat, x.m_lng,
+          x.origin_hub, x.o_lat, x.o_lng,
+          x.dest_hub, x.m_lat AS dest_lat, x.m_lng AS dest_lng,
           ${MOVE_SIM_EXPR} AS raw_sim,
-          ROUND(${MOVE_SIM_EXPR}, 3) AS sim_score
+          ROUND(${MOVE_SIM_EXPR}, 3) AS sim_score,
+          calc_distance_km(x.o_lat, x.o_lng, x.m_lat, x.m_lng) AS raw_move_dist_km,
+          ROUND(calc_distance_km(x.o_lat, x.o_lng, x.m_lat, x.m_lng), 1) AS move_dist_km
         FROM x CROSS JOIN q
-        ORDER BY raw_sim DESC, x.dest_hub ASC
-        LIMIT 1
+      ),
+      max_info AS (
+        SELECT MAX(raw_sim) AS max_sim FROM scored
+      ),
+      p4_top_moves AS (
+        SELECT s.*
+        FROM scored s CROSS JOIN max_info mi
+        WHERE ABS(s.raw_sim - mi.max_sim) < 1e-9
       )
       SELECT
-        m.sim_score, m.origin_hub, m.dest_hub,
-        m.m_lat AS dest_lat, m.m_lng AS dest_lng,
-        ROUND(calc_distance_km(m.o_lat, m.o_lng, m.m_lat, m.m_lng), 1) AS move_dist_km,
-        NULL AS hotel, NULL AS cost,
-        NULL AS stay_lat, NULL AS stay_lng, NULL AS step2_dist_km,
-        a.verb, a.shop,
-        a.s_lat AS act_lat, a.s_lng AS act_lng,
-        CASE
-          WHEN a.shop IS NOT NULL THEN ROUND(calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng), 2)
-          ELSE NULL
-        END AS act_dist_km,
-        NULL AS step3_dist_km
-      FROM p4_move m
+        m.origin_hub, m.dest_hub, m.dest_lat, m.dest_lng,
+        m.raw_sim, m.sim_score, m.move_dist_km,
+        COUNT(a.shop) AS act_count
+      FROM p4_top_moves m
       LEFT JOIN activity_matrix a
+        ON calc_distance_km(m.dest_lat, m.dest_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
+      GROUP BY m.origin_hub, m.dest_hub, m.dest_lat, m.dest_lng,
+               m.raw_sim, m.sim_score, m.raw_move_dist_km, m.move_dist_km
+      ORDER BY m.raw_move_dist_km ASC, m.dest_hub ASC;`,
+    actsByHubSql: `
+      SELECT
+        a.shop, a.verb, a.s_lat AS act_lat, a.s_lng AS act_lng,
+        ROUND(calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng), 2) AS act_dist_km
+      FROM move_matrix m
+      JOIN activity_matrix a
         ON calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
-      ORDER BY CASE WHEN a.shop IS NULL THEN 1 ELSE 0 END ASC,
-               calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) ASC,
-               a.shop ASC;`
+      WHERE m.hub = ?
+      ORDER BY calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) ASC, a.shop ASC;`,
+    step2ForHubSql: `
+      SELECT
+        m.hub AS 基準移動先, a.shop, a.verb,
+        ROUND(calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng), 2) AS dist_km
+      FROM move_matrix m
+      JOIN activity_matrix a
+        ON calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) <= ${ACTIVITY_RADIUS_KM}
+      WHERE m.hub = ?
+      ORDER BY calc_distance_km(m.m_lat, m.m_lng, a.s_lat, a.s_lng) ASC, a.shop ASC;`
   }
 };
 
@@ -833,43 +890,31 @@ function runRecommendation() {
     return;
   }
 
-  const pipeline = PATTERN_PIPELINES[patternKey];
-  const traceSteps =
-    patternKey === "p4"
-      ? [...PATTERN_PIPELINES.p1.steps.slice(0, 3), pipeline.daytripStep2]
-      : pipeline.steps;
-
   try {
+    if (patternKey === "p1") {
+      const topMoves = queryRows(PATTERN_PIPELINES.p1.topMovesSql);
+      p1State = { items: topMoves, selectedIndex: 0 };
+      renderP1Selection(0);
+      return;
+    }
+    if (patternKey === "p2") {
+      const topStays = queryRows(PATTERN_PIPELINES.p2.topStaysSql);
+      p2State = { items: topStays, selectedIndex: 0 };
+      renderP2Selection(0);
+      return;
+    }
     if (patternKey === "p3") {
-      const topActs = queryRows(pipeline.topActsSql);
+      const topActs = queryRows(PATTERN_PIPELINES.p3.topActsSql);
       p3State = { items: topActs, selectedIndex: 0 };
       renderP3Selection(0);
       return;
     }
-
-    p3State = { items: [], selectedIndex: 0 };
-    const finalRows = queryRows(pipeline.finalSql);
-    const stayTopRows = (patternKey === "p1")
-      ? queryRows(`
-          WITH q AS (${MOVE_Q_CTE}),
-          x AS (${MOVE_X_CTE}),
-          p1_move AS (
-            SELECT x.dest_hub, x.m_lat, x.m_lng, ${MOVE_SIM_EXPR} AS raw_sim
-            FROM x CROSS JOIN q
-            ORDER BY raw_sim DESC, x.dest_hub ASC
-            LIMIT 1
-          )
-          SELECT s.hotel, s.cost, s.h_lat AS stay_lat, s.h_lng AS stay_lng,
-                 ROUND(calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng), 2) AS stay_dist_km
-          FROM p1_move m
-          CROSS JOIN stay_matrix s
-          ORDER BY calc_distance_km(m.m_lat, m.m_lng, s.h_lat, s.h_lng) ASC, s.hotel ASC
-          LIMIT ${STAY_TOP_K};`)
-      : [];
-
-    renderFinalResult(patternKey, pipeline, finalRows, stayTopRows, []);
-    renderMap(patternKey, pipeline, finalRows, stayTopRows, []);
-    renderTraceTables(traceSteps);
+    if (patternKey === "p4") {
+      const topMoves = queryRows(PATTERN_PIPELINES.p4.topMovesSql);
+      p4State = { items: topMoves, selectedIndex: 0 };
+      renderP4Selection(0);
+      return;
+    }
   } catch (err) {
     showValidationError(`SQL実行エラー: ${err.message}`);
     console.error(err);
@@ -880,6 +925,611 @@ function showValidationError(msg) {
   const el = document.getElementById("validation-msg");
   el.textContent = msg;
   el.classList.remove("hidden");
+}
+
+// パターン①専用：同率1位の移動先都市を全件表示し、クリックされた都市に応じて滞在5件・活動・地図・トレースを更新
+function renderP1Selection(selectedIdx, preserveScroll = false) {
+  const pipeline = PATTERN_PIPELINES.p1;
+  const items = p1State.items || [];
+  const area = document.getElementById("result-area");
+  const prevListEl = preserveScroll ? area.querySelector(".space-card.is-origin-space .act-scroll-frame > ul") : null;
+  const prevScrollTop = prevListEl ? prevListEl.scrollTop : 0;
+
+  if (items.length === 0) {
+    area.innerHTML = `<p class="validation-msg">条件に一致する移動先候補が見つかりませんでした。</p>`;
+    document.getElementById("map-wrapper").classList.add("hidden");
+    renderTraceTables([
+      ...pipeline.steps,
+      { title: "Step 1c: 移動空間 正規化内積ランキング（該当なし）", highlightCount: 0, sql: pipeline.step1cSql }
+    ]);
+    return;
+  }
+
+  const safeIdx = (selectedIdx >= 0 && selectedIdx < items.length) ? selectedIdx : 0;
+  p1State.selectedIndex = safeIdx;
+  const selected = items[safeIdx];
+  const stays = queryRows(pipeline.staysByHubSql, [selected.dest_hub]);
+  const acts = queryRows(pipeline.actsByHubViaStaysSql, [selected.dest_hub]);
+
+  const mapRows = acts.length > 0
+    ? acts.map((a) => ({
+        sim_score: selected.sim_score,
+        origin_hub: selected.origin_hub,
+        dest_hub: selected.dest_hub,
+        dest_lat: selected.dest_lat,
+        dest_lng: selected.dest_lng,
+        move_dist_km: selected.move_dist_km,
+        hotel: stays[0] ? stays[0].hotel : null,
+        cost: stays[0] ? stays[0].cost : null,
+        stay_lat: stays[0] ? stays[0].stay_lat : null,
+        stay_lng: stays[0] ? stays[0].stay_lng : null,
+        verb: a.verb,
+        shop: a.shop,
+        act_lat: a.act_lat,
+        act_lng: a.act_lng,
+        act_dist_km: a.act_dist_km,
+        nearest_hotel: a.nearest_hotel
+      }))
+    : [{
+        sim_score: selected.sim_score,
+        origin_hub: selected.origin_hub,
+        dest_hub: selected.dest_hub,
+        dest_lat: selected.dest_lat,
+        dest_lng: selected.dest_lng,
+        move_dist_km: selected.move_dist_km,
+        hotel: stays[0] ? stays[0].hotel : null,
+        cost: stays[0] ? stays[0].cost : null,
+        stay_lat: stays[0] ? stays[0].stay_lat : null,
+        stay_lng: stays[0] ? stays[0].stay_lng : null,
+        verb: null,
+        shop: null,
+        act_lat: null,
+        act_lng: null,
+        act_dist_km: null,
+        nearest_hotel: null
+      }];
+
+  const isTied = items.length > 1;
+  let moveCard = "";
+  if (isTied) {
+    const moveListHtml = items.map((item, idx) => {
+      const isSel = idx === safeIdx;
+      const summaryLine = SHOW_SUMMARY_IN_ORIGIN_LIST
+        ? `<div class="p3-hub-line">滞在上位${STAY_TOP_K}件から${ACTIVITY_RADIUS_KM}km以内の活動：${item.act_count}件</div>`
+        : "";
+      const pillHtml = isSel ? `<span class="p3-selected-pill">表示中</span>` : "";
+      return `
+        <li>
+          <button type="button" class="p3-act-item${isSel ? " is-selected" : ""}" data-p1-idx="${idx}" aria-pressed="${isSel ? "true" : "false"}">
+            <div class="p3-act-title">
+              <strong>${idx + 1}. ${escapeHtml(item.origin_hub)} → ${escapeHtml(item.dest_hub)}</strong>${pillHtml}
+            </div>
+            <div class="space-meta" style="margin-top: 2px;">類似度：${item.sim_score} ／ 移動距離：${item.move_dist_km} km</div>
+            ${summaryLine}
+          </button>
+        </li>`;
+    }).join("");
+
+    moveCard = `
+      <div class="space-card is-origin-space is-act-fill">
+        <div class="space-tag">移動空間（起点・正規化内積・同率1位：${items.length}件）</div>
+        <p class="p3-guide">各都市をクリックすると滞在候補・活動スポット・地図・Step 2〜3が切り替わります（初期表示は出発地から近い順）。</p>
+        <div class="act-scroll-frame">
+          <ul class="p3-act-list">
+            ${moveListHtml}
+          </ul>
+        </div>
+      </div>`;
+  } else {
+    moveCard = `
+      <div class="space-card is-origin-space">
+        <div class="space-tag">移動空間（起点・正規化内積）</div>
+        <div class="space-main">${escapeHtml(selected.origin_hub)} → ${escapeHtml(selected.dest_hub)}</div>
+        <p class="space-meta">拠点間移動距離：${selected.move_dist_km} km</p>
+      </div>`;
+  }
+
+  const stayCard = stays.length === 0
+    ? `
+      <div class="space-card">
+        <div class="space-tag">滞在空間（大円距離遷移：0件）</div>
+        <div class="space-main">該当宿泊施設なし</div>
+        <p class="space-meta">登録宿泊施設がありません。</p>
+      </div>`
+    : `
+      <div class="space-card">
+        <div class="space-tag">滞在空間（大円距離遷移・上位${stays.length}件）</div>
+        <ul style="list-style: none; margin: 8px 0 0 0; padding: 0;">
+          ${stays.map((st, idx) => `
+            <li style="margin-bottom: 8px; line-height: 1.45;">
+              <strong>${idx + 1}. ${escapeHtml(st.hotel)}</strong>
+              <div class="space-meta" style="margin-top: 2px;">料金：${Number(st.cost).toLocaleString()} 円 ／ 駅から ${st.stay_dist_km} km</div>
+            </li>`).join("")}
+        </ul>
+      </div>`;
+
+  let actCard = "";
+  if (acts.length === 0) {
+    actCard = `
+      <div class="space-card">
+        <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：0件）</div>
+        <div class="space-main">該当スポットなし</div>
+        <p class="space-meta">基準地点から ${ACTIVITY_RADIUS_KM} km 以内に登録スポットがありません。</p>
+      </div>`;
+  } else {
+    const spotListHtml = acts.map((item, idx) => `
+      <li style="margin-bottom: 6px; line-height: 1.5;">
+        <strong>${idx + 1}. ${escapeHtml(item.shop)}</strong>（${escapeHtml(item.verb)}）
+        <span class="space-meta" style="display:inline; margin-left:6px;">— ${item.act_dist_km} km${item.nearest_hotel ? `（最寄り：${escapeHtml(item.nearest_hotel)}）` : ""}</span>
+      </li>`).join("");
+
+    actCard = `
+      <div class="space-card is-act-fill">
+        <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：${acts.length}件）</div>
+        <div class="act-scroll-frame">
+          <ul>
+            ${spotListHtml}
+          </ul>
+        </div>
+      </div>`;
+  }
+
+  const simBadge = isTied
+    ? `<span class="badge">最大類似度：${selected.sim_score}（同率1位：${items.length}件）</span>`
+    : `<span class="badge">起点類似度：${selected.sim_score}</span>`;
+
+  area.innerHTML = `
+    <div class="plan-header">
+      <div><strong>選択パターン：</strong>${escapeHtml(pipeline.label)}</div>
+      <div>
+        ${simBadge}
+        <span class="badge">半径${ACTIVITY_RADIUS_KM}km以内：${acts.length}件</span>
+      </div>
+    </div>
+    <div class="plan-flow plan-flow--no-arrows">${moveCard + stayCard + actCard}</div>`;
+
+  if (preserveScroll && prevScrollTop > 0) {
+    const newListEl = area.querySelector(".space-card.is-origin-space .act-scroll-frame > ul");
+    if (newListEl) newListEl.scrollTop = prevScrollTop;
+  }
+
+  area.querySelectorAll(".p3-act-item[data-p1-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.getAttribute("data-p1-idx"));
+      if (idx !== p1State.selectedIndex) {
+        renderP1Selection(idx, true);
+      }
+    });
+  });
+
+  renderMap("p1", pipeline, mapRows, stays, []);
+
+  const traceSteps = [
+    ...pipeline.steps,
+    {
+      title: isTied
+        ? `Step 1c: 移動空間 正規化内積ランキング（最大類似度の同率1位：${items.length}件を強調）`
+        : "Step 1c: 移動空間 正規化内積ランキング（1位＝移動先）",
+      highlightCount: items.length,
+      sql: pipeline.step1cSql
+    },
+    {
+      title: `Step 2: 移動先（${selected.dest_hub}）の座標 → 滞在空間 大円距離ランキング（近い順・上位${STAY_TOP_K}件）`,
+      highlightCount: STAY_TOP_K,
+      sql: pipeline.step2ForHubSql,
+      params: [selected.dest_hub]
+    },
+    {
+      title: `Step 3: 滞在先上位${STAY_TOP_K}件（${selected.dest_hub}周辺）の座標 → 活動空間 大円距離抽出（半径${ACTIVITY_RADIUS_KM}km以内・重複除去）`,
+      highlightCount: 999,
+      sql: pipeline.step3ForHubSql,
+      params: [selected.dest_hub]
+    }
+  ];
+  renderTraceTables(traceSteps);
+}
+
+// パターン②専用：料金フィルタ通過＆同率1位の宿を安い順で全件表示し、クリックに応じて活動・移動先・地図・トレースを更新
+function renderP2Selection(selectedIdx, preserveScroll = false) {
+  const pipeline = PATTERN_PIPELINES.p2;
+  const items = p2State.items || [];
+  const area = document.getElementById("result-area");
+  const prevListEl = preserveScroll ? area.querySelector(".space-card.is-origin-space .act-scroll-frame > ul") : null;
+  const prevScrollTop = prevListEl ? prevListEl.scrollTop : 0;
+
+  if (items.length === 0) {
+    area.innerHTML = `<p class="validation-msg">条件に一致する候補が見つかりませんでした（滞在空間の料金フィルタ条件を緩めて再実行してください）。</p>`;
+    document.getElementById("map-wrapper").classList.add("hidden");
+    renderTraceTables([
+      ...pipeline.steps,
+      { title: "Step 1c: 滞在空間 正規化内積ランキング（該当なし）", highlightCount: 0, sql: pipeline.step1cSql }
+    ]);
+    return;
+  }
+
+  const safeIdx = (selectedIdx >= 0 && selectedIdx < items.length) ? selectedIdx : 0;
+  p2State.selectedIndex = safeIdx;
+  const selected = items[safeIdx];
+  const acts = queryRows(pipeline.actsByStaySql, [selected.hotel, selected.cost]);
+
+  const mapRows = acts.length > 0
+    ? acts.map((a) => ({
+        sim_score: selected.sim_score,
+        origin_hub: selected.origin_hub,
+        dest_hub: selected.dest_hub,
+        dest_lat: selected.dest_lat,
+        dest_lng: selected.dest_lng,
+        move_dist_km: selected.move_dist_km,
+        hotel: selected.hotel,
+        cost: selected.cost,
+        stay_lat: selected.stay_lat,
+        stay_lng: selected.stay_lng,
+        step3_dist_km: selected.step3_dist_km,
+        verb: a.verb,
+        shop: a.shop,
+        act_lat: a.act_lat,
+        act_lng: a.act_lng,
+        act_dist_km: a.act_dist_km
+      }))
+    : [{
+        sim_score: selected.sim_score,
+        origin_hub: selected.origin_hub,
+        dest_hub: selected.dest_hub,
+        dest_lat: selected.dest_lat,
+        dest_lng: selected.dest_lng,
+        move_dist_km: selected.move_dist_km,
+        hotel: selected.hotel,
+        cost: selected.cost,
+        stay_lat: selected.stay_lat,
+        stay_lng: selected.stay_lng,
+        step3_dist_km: selected.step3_dist_km,
+        verb: null,
+        shop: null,
+        act_lat: null,
+        act_lng: null,
+        act_dist_km: null
+      }];
+
+  const isTied = items.length > 1;
+  let stayCard = "";
+  if (isTied) {
+    const stayListHtml = items.map((item, idx) => {
+      const isSel = idx === safeIdx;
+      const directNote = item.act_count === 0 ? "（宿から直接遷移）" : "";
+      const summaryLine = SHOW_SUMMARY_IN_ORIGIN_LIST
+        ? `<div class="p3-hub-line">周辺活動：${item.act_count}件 ／ → ${escapeHtml(item.dest_hub)}${directNote}（移動 ${item.move_dist_km} km）</div>`
+        : "";
+      const pillHtml = isSel ? `<span class="p3-selected-pill">表示中</span>` : "";
+      return `
+        <li>
+          <button type="button" class="p3-act-item${isSel ? " is-selected" : ""}" data-p2-idx="${idx}" aria-pressed="${isSel ? "true" : "false"}">
+            <div class="p3-act-title">
+              <strong>${idx + 1}. ${escapeHtml(item.hotel)}</strong>${pillHtml}
+            </div>
+            <div class="space-meta" style="margin-top: 2px;">料金：${Number(item.cost).toLocaleString()} 円 ／ 類似度：${item.sim_score}</div>
+            ${summaryLine}
+          </button>
+        </li>`;
+    }).join("");
+
+    stayCard = `
+      <div class="space-card is-origin-space is-act-fill is-fixed-height">
+        <div class="space-tag">滞在空間（起点・フィルタ＋正規化内積・同率1位：${items.length}件）</div>
+        <p class="p3-guide">各宿泊施設をクリックすると周辺活動・移動先・地図・Step 2〜3が切り替わります（初期表示は料金が安い順）。</p>
+        <div class="act-scroll-frame">
+          <ul class="p3-act-list">
+            ${stayListHtml}
+          </ul>
+        </div>
+      </div>`;
+  } else {
+    stayCard = `
+      <div class="space-card is-origin-space">
+        <div class="space-tag">滞在空間（起点・フィルタ＋正規化内積）</div>
+        <div class="space-main">${escapeHtml(selected.hotel)}</div>
+        <p class="space-meta">料金：${Number(selected.cost).toLocaleString()} 円</p>
+      </div>`;
+  }
+
+  let actCard = "";
+  if (acts.length === 0) {
+    actCard = `
+      <div class="space-card">
+        <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：0件）</div>
+        <div class="space-main">該当スポットなし</div>
+        <p class="space-meta">基準地点から ${ACTIVITY_RADIUS_KM} km 以内に登録スポットがありません。</p>
+      </div>`;
+  } else {
+    const spotListHtml = acts.map((item, idx) => `
+      <li style="margin-bottom: 6px; line-height: 1.5;">
+        <strong>${idx + 1}. ${escapeHtml(item.shop)}</strong>（${escapeHtml(item.verb)}）
+        <span class="space-meta" style="display:inline; margin-left:6px;">— ${item.act_dist_km} km</span>
+      </li>`).join("");
+
+    if (isTied) {
+      actCard = `
+        <div class="space-card is-act-fill">
+          <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：${acts.length}件）</div>
+          <div class="act-scroll-frame">
+            <ul>
+              ${spotListHtml}
+            </ul>
+          </div>
+        </div>`;
+    } else {
+      actCard = `
+        <div class="space-card">
+          <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：${acts.length}件）</div>
+          <ul style="list-style: none; margin: 8px 0 0 0; padding: 0 6px 0 0; max-height: 260px; overflow-y: auto;">
+            ${spotListHtml}
+          </ul>
+        </div>`;
+    }
+  }
+
+  const refNote = selected.ref_is_stay === 1
+    ? `<p class="space-meta" style="margin-top: 2px;">滞在先（${escapeHtml(selected.hotel)}）から直接遷移：${selected.step3_dist_km} km</p>`
+    : `<p class="space-meta" style="margin-top: 2px;">活動場所（${escapeHtml(selected.ref_name)}）から：${selected.step3_dist_km} km</p>`;
+  const sameHubNote = (selected.origin_hub === selected.dest_hub)
+    ? `<p class="space-meta" style="margin-top: 4px;">※出発地が最寄り拠点（近場プラン）</p>`
+    : "";
+
+  const moveCard = `
+    <div class="space-card">
+      <div class="space-tag">移動空間（大円距離遷移${isTied ? "・表示中の宿に対応" : ""}）</div>
+      <div class="space-main">${escapeHtml(selected.origin_hub)} → ${escapeHtml(selected.dest_hub)}</div>
+      <p class="space-meta">拠点間移動距離：${selected.move_dist_km} km</p>
+      ${refNote}
+      ${sameHubNote}
+    </div>`;
+
+  const simBadge = isTied
+    ? `<span class="badge">最大類似度：${selected.sim_score}（同率1位：${items.length}件）</span>`
+    : `<span class="badge">起点類似度：${selected.sim_score}</span>`;
+
+  area.innerHTML = `
+    <div class="plan-header">
+      <div><strong>選択パターン：</strong>${escapeHtml(pipeline.label)}</div>
+      <div>
+        ${simBadge}
+        <span class="badge">最終遷移距離：${selected.step3_dist_km != null ? `${selected.step3_dist_km} km` : "-"}</span>
+      </div>
+    </div>
+    <div class="plan-flow plan-flow--no-arrows">${stayCard + actCard + moveCard}</div>`;
+
+  if (preserveScroll && prevScrollTop > 0) {
+    const newListEl = area.querySelector(".space-card.is-origin-space .act-scroll-frame > ul");
+    if (newListEl) newListEl.scrollTop = prevScrollTop;
+  }
+
+  area.querySelectorAll(".p3-act-item[data-p2-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.getAttribute("data-p2-idx"));
+      if (idx !== p2State.selectedIndex) {
+        renderP2Selection(idx, true);
+      }
+    });
+  });
+
+  renderMap("p2", pipeline, mapRows, [], []);
+
+  const traceSteps = [
+    ...pipeline.steps,
+    {
+      title: isTied
+        ? `Step 1c: 滞在空間 正規化内積ランキング（最大類似度の同率1位：${items.length}件を強調）`
+        : "Step 1c: 滞在空間 正規化内積ランキング（1位＝滞在先）",
+      highlightCount: items.length,
+      sql: pipeline.step1cSql
+    },
+    {
+      title: `Step 2: 表示中の滞在先（${selected.hotel}）の座標 → 活動空間 大円距離抽出（半径${ACTIVITY_RADIUS_KM}km以内・全件）`,
+      highlightCount: 999,
+      sql: pipeline.step2ForStaySql,
+      params: [selected.hotel, selected.cost]
+    },
+    {
+      title: selected.ref_is_stay === 1
+        ? `Step 3: 滞在先（${selected.hotel}）の座標 → 移動空間（拠点）大円距離ランキング（1位＝移動先）`
+        : `Step 3: 活動場所1位（${selected.ref_name}）の座標 → 移動空間（拠点）大円距離ランキング（1位＝移動先）`,
+      highlightCount: 1,
+      sql: pipeline.step3ForStaySql,
+      params: [selected.hotel, selected.cost]
+    }
+  ];
+  renderTraceTables(traceSteps);
+}
+
+// パターン④専用（日帰り）：同率1位の移動先都市を全件表示し、クリックに応じて活動・地図・Step 2を更新
+function renderP4Selection(selectedIdx, preserveScroll = false) {
+  const pipeline = PATTERN_PIPELINES.p4;
+  const p1Pipeline = PATTERN_PIPELINES.p1;
+  const items = p4State.items || [];
+  const area = document.getElementById("result-area");
+  const prevListEl = preserveScroll ? area.querySelector(".space-card.is-origin-space .act-scroll-frame > ul") : null;
+  const prevScrollTop = prevListEl ? prevListEl.scrollTop : 0;
+
+  if (items.length === 0) {
+    area.innerHTML = `<p class="validation-msg">条件に一致する移動先候補が見つかりませんでした。</p>`;
+    document.getElementById("map-wrapper").classList.add("hidden");
+    renderTraceTables([
+      ...p1Pipeline.steps,
+      { title: "Step 1c: 移動空間 正規化内積ランキング（該当なし）", highlightCount: 0, sql: p1Pipeline.step1cSql }
+    ]);
+    return;
+  }
+
+  const safeIdx = (selectedIdx >= 0 && selectedIdx < items.length) ? selectedIdx : 0;
+  p4State.selectedIndex = safeIdx;
+  const selected = items[safeIdx];
+  const acts = queryRows(pipeline.actsByHubSql, [selected.dest_hub]);
+
+  const mapRows = acts.length > 0
+    ? acts.map((a) => ({
+        sim_score: selected.sim_score,
+        origin_hub: selected.origin_hub,
+        dest_hub: selected.dest_hub,
+        dest_lat: selected.dest_lat,
+        dest_lng: selected.dest_lng,
+        move_dist_km: selected.move_dist_km,
+        hotel: null,
+        cost: null,
+        stay_lat: null,
+        stay_lng: null,
+        verb: a.verb,
+        shop: a.shop,
+        act_lat: a.act_lat,
+        act_lng: a.act_lng,
+        act_dist_km: a.act_dist_km
+      }))
+    : [{
+        sim_score: selected.sim_score,
+        origin_hub: selected.origin_hub,
+        dest_hub: selected.dest_hub,
+        dest_lat: selected.dest_lat,
+        dest_lng: selected.dest_lng,
+        move_dist_km: selected.move_dist_km,
+        hotel: null,
+        cost: null,
+        stay_lat: null,
+        stay_lng: null,
+        verb: null,
+        shop: null,
+        act_lat: null,
+        act_lng: null,
+        act_dist_km: null
+      }];
+
+  const isTied = items.length > 1;
+  let moveCard = "";
+  if (isTied) {
+    const moveListHtml = items.map((item, idx) => {
+      const isSel = idx === safeIdx;
+      const summaryLine = SHOW_SUMMARY_IN_ORIGIN_LIST
+        ? `<div class="p3-hub-line">拠点から${ACTIVITY_RADIUS_KM}km以内の活動：${item.act_count}件</div>`
+        : "";
+      const pillHtml = isSel ? `<span class="p3-selected-pill">表示中</span>` : "";
+      return `
+        <li>
+          <button type="button" class="p3-act-item${isSel ? " is-selected" : ""}" data-p4-idx="${idx}" aria-pressed="${isSel ? "true" : "false"}">
+            <div class="p3-act-title">
+              <strong>${idx + 1}. ${escapeHtml(item.origin_hub)} → ${escapeHtml(item.dest_hub)}</strong>${pillHtml}
+            </div>
+            <div class="space-meta" style="margin-top: 2px;">類似度：${item.sim_score} ／ 移動距離：${item.move_dist_km} km</div>
+            ${summaryLine}
+          </button>
+        </li>`;
+    }).join("");
+
+    moveCard = `
+      <div class="space-card is-origin-space is-act-fill is-fixed-height">
+        <div class="space-tag">移動空間（起点・正規化内積・同率1位：${items.length}件）</div>
+        <p class="p3-guide">各都市をクリックすると活動スポット・地図・Step 2が切り替わります（初期表示は出発地から近い順）。</p>
+        <div class="act-scroll-frame">
+          <ul class="p3-act-list">
+            ${moveListHtml}
+          </ul>
+        </div>
+      </div>`;
+  } else {
+    moveCard = `
+      <div class="space-card is-origin-space">
+        <div class="space-tag">移動空間（起点・正規化内積）</div>
+        <div class="space-main">${escapeHtml(selected.origin_hub)} → ${escapeHtml(selected.dest_hub)}</div>
+        <p class="space-meta">拠点間移動距離：${selected.move_dist_km} km</p>
+      </div>`;
+  }
+
+  const stayCard = `
+    <div class="space-card is-skipped">
+      <div class="space-tag">滞在空間（スキップ）</div>
+      <div class="space-main">日帰り（宿泊なし）</div>
+      <p class="space-meta">移動先座標から活動空間へ直接遷移</p>
+    </div>`;
+
+  let actCard = "";
+  if (acts.length === 0) {
+    actCard = `
+      <div class="space-card">
+        <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：0件）</div>
+        <div class="space-main">該当スポットなし</div>
+        <p class="space-meta">基準地点から ${ACTIVITY_RADIUS_KM} km 以内に登録スポットがありません。</p>
+      </div>`;
+  } else {
+    const spotListHtml = acts.map((item, idx) => `
+      <li style="margin-bottom: 6px; line-height: 1.5;">
+        <strong>${idx + 1}. ${escapeHtml(item.shop)}</strong>（${escapeHtml(item.verb)}）
+        <span class="space-meta" style="display:inline; margin-left:6px;">— ${item.act_dist_km} km</span>
+      </li>`).join("");
+
+    if (isTied) {
+      actCard = `
+        <div class="space-card is-act-fill">
+          <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：${acts.length}件）</div>
+          <div class="act-scroll-frame">
+            <ul>
+              ${spotListHtml}
+            </ul>
+          </div>
+        </div>`;
+    } else {
+      actCard = `
+        <div class="space-card">
+          <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：${acts.length}件）</div>
+          <ul style="list-style: none; margin: 8px 0 0 0; padding: 0 6px 0 0; max-height: 260px; overflow-y: auto;">
+            ${spotListHtml}
+          </ul>
+        </div>`;
+    }
+  }
+
+  const simBadge = isTied
+    ? `<span class="badge">最大類似度：${selected.sim_score}（同率1位：${items.length}件）</span>`
+    : `<span class="badge">起点類似度：${selected.sim_score}</span>`;
+
+  area.innerHTML = `
+    <div class="plan-header">
+      <div><strong>選択パターン：</strong>${escapeHtml(pipeline.label)}</div>
+      <div>
+        ${simBadge}
+        <span class="badge">半径${ACTIVITY_RADIUS_KM}km以内：${acts.length}件</span>
+      </div>
+    </div>
+    <div class="plan-flow plan-flow--no-arrows">${moveCard + stayCard + actCard}</div>`;
+
+  if (preserveScroll && prevScrollTop > 0) {
+    const newListEl = area.querySelector(".space-card.is-origin-space .act-scroll-frame > ul");
+    if (newListEl) newListEl.scrollTop = prevScrollTop;
+  }
+
+  area.querySelectorAll(".p3-act-item[data-p4-idx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.getAttribute("data-p4-idx"));
+      if (idx !== p4State.selectedIndex) {
+        renderP4Selection(idx, true);
+      }
+    });
+  });
+
+  renderMap("p4", pipeline, mapRows, [], []);
+
+  const traceSteps = [
+    ...p1Pipeline.steps,
+    {
+      title: isTied
+        ? `Step 1c: 移動空間 正規化内積ランキング（最大類似度の同率1位：${items.length}件を強調）`
+        : "Step 1c: 移動空間 正規化内積ランキング（1位＝移動先）",
+      highlightCount: items.length,
+      sql: p1Pipeline.step1cSql
+    },
+    {
+      title: `Step 2（日帰り）: 移動先（${selected.dest_hub}）の座標 → 活動空間 大円距離抽出（半径${ACTIVITY_RADIUS_KM}km以内・全件）`,
+      highlightCount: 999,
+      sql: pipeline.step2ForHubSql,
+      params: [selected.dest_hub]
+    }
+  ];
+  renderTraceTables(traceSteps);
 }
 
 // パターン③専用：同率1位全件を一覧表示し、クリックされた活動スポットに応じて移動・滞在・地図・トレースを更新
@@ -1516,6 +2166,13 @@ function escapeHtml(str) {
       display: flex;
       flex-direction: column;
       align-items: stretch;
+    }
+    .plan-flow--no-arrows .space-card.is-fixed-height {
+      height: 380px;
+      box-sizing: border-box;
+    }
+    .plan-flow--no-arrows .space-card.is-fixed-height > .act-scroll-frame {
+      min-height: 180px;
     }
     .plan-flow--no-arrows .space-card.is-act-fill > .space-tag {
       align-self: flex-start;
