@@ -1,12 +1,34 @@
 // ============================================================
+// 推薦ルール（最新版）
+// ------------------------------------------------------------
+// 【共通】
+//   ・起点空間：印象語 → クエリベクトル q（辞書和の符号 SIGN）と各候補 x の
+//     正規化内積 sim = q・x / (|q||x|) で順位付けし、最大類似度の「同率1位」を全件提示
+//   ・同率1位の初期表示順：①④＝出発地から近い順／②＝料金が安い順／③＝出発地からの移動距離が短い順
+//     （各候補はクリックで切替。後続空間・地図・トレースが連動）
+//   ・空間間の遷移：大円距離（球面余弦定理、R=6371km）
+// 【パターン①】移動 → 滞在 → 活動
+//   滞在：移動先拠点から近い順・上位5件（STAY_TOP_K）
+//   活動：上位5件の各宿から半径2km以内・全件（重複は最寄り宿で1件に集約）
+// 【パターン②】滞在 → 活動 → 移動
+//   滞在：最大料金フィルタ通過後に正規化内積
+//   活動：宿から半径2km以内・全件
+//   移動：最寄り活動スポット（0件なら宿）に最も近い拠点
+// 【パターン③】活動 → 移動 → 滞在
+//   移動：活動スポットに最も近い拠点
+//   滞在：その拠点から近い順・上位5件（STAY_TOP_K）
+// 【パターン④】日帰り：移動 → 活動
+//   活動：移動先拠点から半径2km以内・全件（滞在はスキップ）
+// ============================================================
+
+// ============================================================
 // 設定エリア（将来データセットや語彙を入れ替える場合はここを変更）
 // ============================================================
 const DATA_SQL_PATH = "./data.sql";
 const SQL_WASM_CDN  = "https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.10.3/";
 
-// システム定数：距離遷移の探索上限（km）と最大表示件数
+// システム定数：活動空間の探索半径（km）。半径内は件数制限なしで全件表示
 const ACTIVITY_RADIUS_KM = 2.0;
-const MAX_ACTIVITY_RADIUS_KM = ACTIVITY_RADIUS_KM; // 後方互換エイリアス
 const STAY_TOP_K = 5; // パターン①・③：移動先から近い順に抽出する宿泊施設の上位件数
 // パターン③（活動起点）の表示モード切替
 //   true  = 案C：同率1位の活動スポット各行に「最寄り拠点・距離」を併記＋クリック切替
@@ -813,7 +835,6 @@ const PATTERN_PIPELINES = {
     label: "④ 日帰り：移動 → 活動",
     originSpace: "move",
     isDaytrip: true,
-    steps: [],
     topMovesSql: `
       WITH q AS (${MOVE_Q_CTE}),
       x AS (${MOVE_X_CTE}),
@@ -1002,7 +1023,7 @@ function renderP1Selection(selectedIdx, preserveScroll = false) {
         <li>
           <button type="button" class="p3-act-item${isSel ? " is-selected" : ""}" data-p1-idx="${idx}" aria-pressed="${isSel ? "true" : "false"}">
             <div class="p3-act-title">
-              <strong>${idx + 1}. ${escapeHtml(item.origin_hub)} → ${escapeHtml(item.dest_hub)}</strong>${pillHtml}
+              <strong>${escapeHtml(item.origin_hub)} → ${escapeHtml(item.dest_hub)}</strong>${pillHtml}
             </div>
             <div class="space-meta" style="margin-top: 2px;">類似度：${item.sim_score} ／ 移動距離：${item.move_dist_km} km</div>
             ${summaryLine}
@@ -1011,7 +1032,7 @@ function renderP1Selection(selectedIdx, preserveScroll = false) {
     }).join("");
 
     moveCard = `
-      <div class="space-card is-origin-space is-act-fill">
+      <div class="space-card is-origin-space is-act-fill is-fixed-height">
         <div class="space-tag">移動空間（起点・正規化内積・同率1位：${items.length}件）</div>
         <p class="p3-guide">各都市をクリックすると滞在候補・活動スポット・地図・Step 2〜3が切り替わります（初期表示は出発地から近い順）。</p>
         <div class="act-scroll-frame">
@@ -1204,7 +1225,7 @@ function renderP2Selection(selectedIdx, preserveScroll = false) {
         <li>
           <button type="button" class="p3-act-item${isSel ? " is-selected" : ""}" data-p2-idx="${idx}" aria-pressed="${isSel ? "true" : "false"}">
             <div class="p3-act-title">
-              <strong>${idx + 1}. ${escapeHtml(item.hotel)}</strong>${pillHtml}
+              <strong>${escapeHtml(item.hotel)}</strong>${pillHtml}
             </div>
             <div class="space-meta" style="margin-top: 2px;">料金：${Number(item.cost).toLocaleString()} 円 ／ 類似度：${item.sim_score}</div>
             ${summaryLine}
@@ -1413,7 +1434,7 @@ function renderP4Selection(selectedIdx, preserveScroll = false) {
         <li>
           <button type="button" class="p3-act-item${isSel ? " is-selected" : ""}" data-p4-idx="${idx}" aria-pressed="${isSel ? "true" : "false"}">
             <div class="p3-act-title">
-              <strong>${idx + 1}. ${escapeHtml(item.origin_hub)} → ${escapeHtml(item.dest_hub)}</strong>${pillHtml}
+              <strong>${escapeHtml(item.origin_hub)} → ${escapeHtml(item.dest_hub)}</strong>${pillHtml}
             </div>
             <div class="space-meta" style="margin-top: 2px;">類似度：${item.sim_score} ／ 移動距離：${item.move_dist_km} km</div>
             ${summaryLine}
@@ -1617,7 +1638,7 @@ function renderP3Selection(selectedIdx, preserveScroll = false) {
       <li>
         <button type="button" class="p3-act-item${isSel ? " is-selected" : ""}" data-p3-idx="${idx}" aria-pressed="${isSel ? "true" : "false"}">
           <div class="p3-act-title">
-            <strong>${idx + 1}. ${escapeHtml(item.shop)}</strong>${pillHtml}
+            <strong>${escapeHtml(item.shop)}</strong>${pillHtml}
           </div>
           <div class="space-meta" style="margin-top: 2px;">${escapeHtml(item.verb)} ／ 類似度：${item.sim_score}</div>
           ${hubLine}
@@ -1627,7 +1648,7 @@ function renderP3Selection(selectedIdx, preserveScroll = false) {
 
   const actCard = isTied
     ? `
-    <div class="space-card is-origin-space is-act-fill">
+    <div class="space-card is-origin-space is-act-fill is-fixed-height">
       <div class="space-tag">${actTag}</div>
       ${actGuide}
       <div class="act-scroll-frame">
@@ -1730,151 +1751,6 @@ function renderP3Selection(selectedIdx, preserveScroll = false) {
   renderTraceTables(traceSteps);
 }
 
-function renderFinalResult(patternKey, pipeline, rows, stayTopRows = [], actTopRows = []) {
-  const area = document.getElementById("result-area");
-  const row = rows[0] || null;
-  if (!row) {
-    area.innerHTML = `<p class="validation-msg">条件に一致する候補が見つかりませんでした（滞在空間の料金フィルタ条件を緩めて再実行してください）。</p>`;
-    return;
-  }
-
-  const moveCard = `
-    <div class="space-card ${pipeline.originSpace === "move" ? "is-origin-space" : ""}">
-      <div class="space-tag">移動空間 ${pipeline.originSpace === "move" ? "（起点・正規化内積）" : "（大円距離遷移）"}</div>
-      <div class="space-main">${escapeHtml(row.origin_hub)} → ${escapeHtml(row.dest_hub)}</div>
-      <p class="space-meta">拠点間移動距離：${row.move_dist_km} km</p>
-    </div>`;
-
-  const p3Stays = patternKey === "p3" ? rows.filter((r) => r.hotel != null) : [];
-
-  const stayCard = pipeline.isDaytrip
-    ? `
-    <div class="space-card is-skipped">
-      <div class="space-tag">滞在空間（スキップ）</div>
-      <div class="space-main">日帰り（宿泊なし）</div>
-      <p class="space-meta">移動先座標から活動空間へ直接遷移</p>
-    </div>`
-    : (patternKey === "p1" && stayTopRows.length > 0)
-      ? `
-    <div class="space-card">
-      <div class="space-tag">滞在空間（大円距離遷移・上位${stayTopRows.length}件）</div>
-      <ul style="list-style: none; margin: 8px 0 0 0; padding: 0;">
-        ${stayTopRows.map((st, idx) => `
-          <li style="margin-bottom: 8px; line-height: 1.45;">
-            <strong>${idx + 1}. ${escapeHtml(st.hotel)}</strong>
-            <div class="space-meta" style="margin-top: 2px;">料金：${Number(st.cost).toLocaleString()} 円 ／ 駅から ${st.stay_dist_km} km</div>
-          </li>`).join("")}
-      </ul>
-    </div>`
-      : (patternKey === "p3")
-        ? p3Stays.length === 0
-          ? `
-    <div class="space-card">
-      <div class="space-tag">滞在空間（大円距離遷移：0件）</div>
-      <div class="space-main">該当宿泊施設なし</div>
-      <p class="space-meta">登録宿泊施設がありません。</p>
-    </div>`
-          : `
-    <div class="space-card">
-      <div class="space-tag">滞在空間（大円距離遷移・近い順・上位${p3Stays.length}件）</div>
-      <ul style="list-style: none; margin: 8px 0 0 0; padding: 0;">
-        ${p3Stays.map((st, idx) => `
-          <li style="margin-bottom: 8px; line-height: 1.45;">
-            <strong>${idx + 1}. ${escapeHtml(st.hotel)}</strong>
-            <div class="space-meta" style="margin-top: 2px;">料金：${Number(st.cost).toLocaleString()} 円 ／ 駅から ${st.step3_dist_km} km</div>
-          </li>`).join("")}
-      </ul>
-    </div>`
-        : row.hotel == null
-          ? `
-    <div class="space-card">
-      <div class="space-tag">滞在空間（大円距離遷移・${ACTIVITY_RADIUS_KM}km以内：0件）</div>
-      <div class="space-main">該当宿泊施設なし</div>
-      <p class="space-meta">基準地点から ${ACTIVITY_RADIUS_KM} km 以内に登録宿泊施設がありません。</p>
-    </div>`
-          : `
-    <div class="space-card ${pipeline.originSpace === "stay" ? "is-origin-space" : ""}">
-      <div class="space-tag">滞在空間 ${pipeline.originSpace === "stay" ? "（起点・フィルタ＋正規化内積）" : "（大円距離遷移）"}</div>
-      <div class="space-main">${escapeHtml(row.hotel)}</div>
-      <p class="space-meta">料金：${Number(row.cost).toLocaleString()} 円</p>
-    </div>`;
-
-  let actCard = "";
-  const actSpots = rows.filter((r) => r.shop != null);
-
-  if (pipeline.originSpace === "activity") {
-    const p3ActList = actTopRows.length > 0 ? actTopRows : [row];
-    actCard = `
-      <div class="space-card is-origin-space">
-        <div class="space-tag">活動空間（起点・正規化内積・上位${p3ActList.length}件）</div>
-        <ul style="list-style: none; margin: 8px 0 0 0; padding: 0;">
-          ${p3ActList.map((item, idx) => `
-            <li style="margin-bottom: 8px; line-height: 1.45;">
-              <strong>${idx + 1}. ${escapeHtml(item.shop)}</strong>（${escapeHtml(item.verb)}）
-              <div class="space-meta" style="margin-top: 2px;">類似度：${item.sim_score}${idx === 0 ? "（移動先の基準地点）" : ""}</div>
-            </li>`).join("")}
-        </ul>
-      </div>`;
-  } else if (actSpots.length === 0) {
-    actCard = `
-      <div class="space-card">
-        <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：${actSpots.length}件）</div>
-        <div class="space-main">該当スポットなし</div>
-        <p class="space-meta">基準地点から ${ACTIVITY_RADIUS_KM} km 以内に登録スポットがありません。</p>
-      </div>`;
-  } else {
-    const spotListHtml = actSpots
-      .map(
-        (item, idx) => `
-          <li style="margin-bottom: 6px; line-height: 1.5;">
-            <strong>${idx + 1}. ${escapeHtml(item.shop)}</strong>（${escapeHtml(item.verb)}）
-            <span class="space-meta" style="display:inline; margin-left:6px;">— ${item.act_dist_km} km${item.nearest_hotel ? `（最寄り：${escapeHtml(item.nearest_hotel)}）` : ""}</span>
-          </li>`
-      )
-      .join("");
-
-    actCard = (patternKey === "p1")
-      ? `
-      <div class="space-card is-act-fill">
-        <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：${actSpots.length}件）</div>
-        <div class="act-scroll-frame">
-          <ul>
-            ${spotListHtml}
-          </ul>
-        </div>
-      </div>`
-      : `
-      <div class="space-card">
-        <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：${actSpots.length}件）</div>
-        <ul style="list-style: none; margin: 8px 0 0 0; padding: 0 6px 0 0; max-height: 260px; overflow-y: auto;">
-          ${spotListHtml}
-        </ul>
-      </div>`;
-  }
-
-  let orderedCards = "";
-  if (patternKey === "p1" || patternKey === "p4") orderedCards = moveCard + stayCard + actCard;
-  else if (patternKey === "p2") orderedCards = stayCard + actCard + moveCard;
-  else if (patternKey === "p3") orderedCards = actCard + moveCard + stayCard;
-
-  const rightBadgeHtml =
-    patternKey === "p1" || patternKey === "p4"
-      ? `<span class="badge">半径${ACTIVITY_RADIUS_KM}km以内：${actSpots.length}件</span>`
-      : patternKey === "p3"
-        ? `<span class="badge">宿泊候補：上位${p3Stays.length}件</span>`
-        : `<span class="badge">最終遷移距離：${row.step3_dist_km != null ? `${row.step3_dist_km} km` : "-"}</span>`;
-
-  area.innerHTML = `
-    <div class="plan-header">
-      <div><strong>選択パターン：</strong>${escapeHtml(pipeline.label)}</div>
-      <div>
-        <span class="badge">起点類似度：${row.sim_score}</span>
-        ${rightBadgeHtml}
-      </div>
-    </div>
-    <div class="plan-flow plan-flow--no-arrows">${orderedCards}</div>`;
-}
-
 // ============================================================
 // Leaflet.js による日本地図表示＆ピン立て
 // ============================================================
@@ -1948,7 +1824,7 @@ function renderMap(patternKey, pipeline, rows, stayTopRows = [], actTopRows = []
       stayMarker.addTo(mapLayerGroup);
 
       L.circle(stayLatLng, {
-        radius: MAX_ACTIVITY_RADIUS_KM * 1000,
+        radius: ACTIVITY_RADIUS_KM * 1000,
         color: "#2563eb",
         weight: 1,
         dashArray: "5, 5",
@@ -1989,7 +1865,7 @@ function renderMap(patternKey, pipeline, rows, stayTopRows = [], actTopRows = []
 
     if (patternKey === "p2") {
       L.circle(stayLatLng, {
-        radius: MAX_ACTIVITY_RADIUS_KM * 1000,
+        radius: ACTIVITY_RADIUS_KM * 1000,
         color: "#2563eb",
         weight: 1.5,
         dashArray: "5, 5",
@@ -2015,7 +1891,7 @@ function renderMap(patternKey, pipeline, rows, stayTopRows = [], actTopRows = []
 
     if (patternKey === "p4") {
       L.circle(cityLatLng, {
-        radius: MAX_ACTIVITY_RADIUS_KM * 1000,
+        radius: ACTIVITY_RADIUS_KM * 1000,
         color: "#16a34a",
         weight: 1.5,
         dashArray: "5, 5",
@@ -2155,7 +2031,7 @@ function escapeHtml(str) {
 }
 
 
-// 矢印非表示・カード内スクロール用の最小スタイル補正
+// カード内スクロール・同率1位リスト用の最小スタイル補正
 (function injectUiTweaks() {
   if (document.getElementById("ui-tweaks-style")) return;
   const style = document.createElement("style");
@@ -2197,10 +2073,6 @@ function escapeHtml(str) {
       padding: 0 6px 0 0;
       overflow-y: auto;
     }
-    .plan-flow--no-arrows .space-card::before,
-    .plan-flow--no-arrows .space-card::after { content: none !important; display: none !important; }
-    .plan-flow--no-arrows > .flow-arrow,
-    .plan-flow--no-arrows > .arrow { display: none !important; }
     .p3-guide {
       flex-shrink: 0;
       margin: 6px 0 0 0;
