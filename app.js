@@ -991,7 +991,17 @@ function renderFinalResult(patternKey, pipeline, rows, stayTopRows = [], actTopR
       )
       .join("");
 
-    actCard = `
+    actCard = (patternKey === "p1")
+      ? `
+      <div class="space-card is-act-fill">
+        <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：${actSpots.length}件）</div>
+        <div class="act-scroll-frame">
+          <ul>
+            ${spotListHtml}
+          </ul>
+        </div>
+      </div>`
+      : `
       <div class="space-card">
         <div class="space-tag">活動空間（大円距離遷移・半径${ACTIVITY_RADIUS_KM}km以内：${actSpots.length}件）</div>
         <ul style="list-style: none; margin: 8px 0 0 0; padding: 0 6px 0 0; max-height: 260px; overflow-y: auto;">
@@ -1291,6 +1301,34 @@ function escapeHtml(str) {
   style.id = "ui-tweaks-style";
   style.textContent = `
     .plan-flow--no-arrows { gap: 16px; }
+    .plan-flow--no-arrows .space-card.is-act-fill {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .plan-flow--no-arrows .space-card.is-act-fill > .space-tag {
+      align-self: flex-start;
+      flex-shrink: 0;
+    }
+    .plan-flow--no-arrows .space-card.is-act-fill > .act-scroll-frame {
+      position: relative;
+      flex: 1 1 auto;
+      width: 100%;
+      min-height: 260px;
+      margin-top: 8px;
+    }
+    .plan-flow--no-arrows .space-card.is-act-fill > .act-scroll-frame > ul {
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      left: 0;
+      max-height: none;
+      list-style: none;
+      margin: 0;
+      padding: 0 6px 0 0;
+      overflow-y: auto;
+    }
     .plan-flow--no-arrows .space-card::before,
     .plan-flow--no-arrows .space-card::after { content: none !important; display: none !important; }
     .plan-flow--no-arrows > .flow-arrow,
