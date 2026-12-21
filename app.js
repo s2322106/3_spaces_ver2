@@ -883,10 +883,12 @@ function showValidationError(msg) {
 }
 
 // パターン③専用：同率1位全件を一覧表示し、クリックされた活動スポットに応じて移動・滞在・地図・トレースを更新
-function renderP3Selection(selectedIdx) {
+function renderP3Selection(selectedIdx, preserveScroll = false) {
   const pipeline = PATTERN_PIPELINES.p3;
   const items = p3State.items || [];
   const area = document.getElementById("result-area");
+  const prevListEl = preserveScroll ? area.querySelector(".act-scroll-frame > ul") : null;
+  const prevScrollTop = prevListEl ? prevListEl.scrollTop : 0;
 
   if (items.length === 0) {
     area.innerHTML = `<p class="validation-msg">条件に一致する活動スポットが見つかりませんでした。</p>`;
@@ -973,7 +975,18 @@ function renderP3Selection(selectedIdx) {
       </li>`;
   }).join("");
 
-  const actCard = `
+  const actCard = isTied
+    ? `
+    <div class="space-card is-origin-space is-act-fill">
+      <div class="space-tag">${actTag}</div>
+      ${actGuide}
+      <div class="act-scroll-frame">
+        <ul class="p3-act-list">
+          ${actListHtml}
+        </ul>
+      </div>
+    </div>`
+    : `
     <div class="space-card is-origin-space">
       <div class="space-tag">${actTag}</div>
       ${actGuide}
@@ -1028,11 +1041,16 @@ function renderP3Selection(selectedIdx) {
     </div>
     <div class="plan-flow plan-flow--no-arrows">${actCard + moveCard + stayCard}</div>`;
 
+  if (preserveScroll && prevScrollTop > 0) {
+    const newListEl = area.querySelector(".act-scroll-frame > ul");
+    if (newListEl) newListEl.scrollTop = prevScrollTop;
+  }
+
   area.querySelectorAll(".p3-act-item").forEach((btn) => {
     btn.addEventListener("click", () => {
       const idx = Number(btn.getAttribute("data-p3-idx"));
       if (idx !== p3State.selectedIndex) {
-        renderP3Selection(idx);
+        renderP3Selection(idx, true);
       }
     });
   });
@@ -1527,7 +1545,8 @@ function escapeHtml(str) {
     .plan-flow--no-arrows > .flow-arrow,
     .plan-flow--no-arrows > .arrow { display: none !important; }
     .p3-guide {
-      margin: 6px 0 8px 0;
+      flex-shrink: 0;
+      margin: 6px 0 0 0;
       font-size: 0.78rem;
       line-height: 1.45;
       color: #475569;
@@ -1539,6 +1558,9 @@ function escapeHtml(str) {
       display: flex;
       flex-direction: column;
       gap: 6px;
+    }
+    .p3-act-list > li {
+      flex-shrink: 0;
     }
     .p3-act-item {
       width: 100%;
